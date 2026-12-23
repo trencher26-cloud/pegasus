@@ -4,6 +4,7 @@
 // Usage: abi_test <valid.pirb> <unsupported.pirb> <bool_eq.pirb>
 #include "pegasus/backend.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -64,6 +65,23 @@ int main(int argc, char **argv) {
   EXPECT(ir.find("define i32 @main()") != std::string::npos, "IR defines main");
   EXPECT(emit(unsup, nullptr, &err) == PEGASUS_ERR_UNSUPPORTED, "unsupported PIR is reported as such");
   EXPECT(err.find("not supported by the native backend yet") != std::string::npos, "unsupported message");
+
+  // Text that is not UTF-8 is malformed, as in the Rust reader: the runtime
+  // decodes `str` values without checking. Break the entry's name.
+  {
+    const std::string name = "main";
+    auto c = good;
+    auto it = std::search(c.begin(), c.end(), name.begin(), name.end());
+    EXPECT(it != c.end(), "fixture names main");
+    for (std::vector<uint8_t> bad : {std::vector<uint8_t>{0xff}, {0xc0, 0x80}, {0xe0, 0x80, 0x80}, {0xed, 0xa0, 0x80},
+                                     {0xf4, 0x90, 0x80, 0x80}, {'a', 'b', 'c', 0xc3}}) {
+      auto d = c;
+      std::copy(bad.begin(), bad.end(), d.begin() + (it - c.begin()));
+      reseal(d);
+      EXPECT(emit(d, nullptr, &err) == PEGASUS_ERR_FORMAT, "non-UTF-8 text refused");
+      EXPECT(err.find("not UTF-8") != std::string::npos, "UTF-8 message");
+    }
+  }
 
   // Review finding 1 (PIR0.4): `bool` has no ordering. Rewrite the
   // fixture's only `cmp.eq` on booleans into each ordering and reseal: the

@@ -1,0 +1,72 @@
+//@ result: ([0, 1, 2, 3, 4, 5, 6, -1, -1], "Zoo", Ok(2), Err("no such key"), [true, true, false, false, false, true], [false, false, true, true, false, true], [Silence, Say("tab\there"), Both("\"quoted\" it's", '"')], ("Ada", "hey"), ["raw\\n", "line one\nline \"two\"", "e\u{301} \u{200b}😀\\", "\01\u{7f}"], true, Some("end"))
+// `str` on both native paths: literals (escapes, raw, multi-line, NUL,
+// non-ASCII), `==` and byte ordering, `match` on text, copying, `str` in
+// structs, enums, tuples, arrays, options, results and closures, and the
+// interpreter's result format.
+
+struct Entry {
+    key: str
+    value: i32
+}
+
+enum Reply {
+    Silence,
+    Say(str),
+    Both(str, char),
+}
+
+fn code(s: str) -> i32 = match s {
+    "" => 0,
+    "get" => 1,
+    "put" | "post" => 2,
+    "delete" => 3,
+    "naïve" => 4,
+    "a\0b" => 5,
+    x if x > "z" => 6,
+    _ => -1,
+}
+
+fn min_of(xs: [str; 5]) -> str {
+    var best = xs[0]
+    var i: usize = 1
+    while i < 5 {
+        if xs[i] < best {
+            best = xs[i]
+        }
+        i += 1
+    }
+    best
+}
+
+fn lookup(table: [Entry; 3], key: str) -> Result<i32, str> {
+    var i: usize = 0
+    while i < 3 {
+        if table[i].key == key {
+            return Ok(table[i].value)
+        }
+        i += 1
+    }
+    Err("no such key")
+}
+
+fn order(a: str, b: str) -> [bool; 6] = [a < b, a <= b, a > b, a >= b, a == b, a != b]
+
+fn reply(k: u8) -> Reply = match k {
+    0 => Reply.Silence,
+    1 => Reply.Say("tab\there"),
+    _ => Reply.Both("\"quoted\" it's", '"'),
+}
+
+fn greet(name: str) -> fn(bool) -> str = (formal) => if formal { name } else { "hey" }
+
+fn main() -> ([i32; 9], str, Result<i32, str>, Result<i32, str>, [bool; 6], [bool; 6], [Reply; 3], (str, str), [str; 4], bool, str?) {
+    let table = [Entry { key: "one", value: 1 }, Entry { key: "two", value: 2 }, Entry { key: "", value: 0 }]
+    let other = [Entry { key: "x", value: 1 }, Entry { key: "y", value: 2 }, Entry { key: "z", value: 3 }]
+    let g = greet("Ada")
+    ([code(""), code("get"), code("post"), code("delete"), code("naïve"), code("a\0b"), code("zebra"), code("a"), code("ge")],
+     min_of(["pear", "fig", "apple", "app", "Zoo"]), lookup(table, "two"), lookup(other, "w"),
+     order("ab", "abc"), order("é", "z"), [reply(0), reply(1), reply(2)], (g(true), g(false)),
+     [r"raw\n", r#"line one
+line "two""#, "e\u{301} \u{200b}😀\\", "\u{0}1\u{7f}"],
+     ("a", 1, 'x') == ("a", 1, 'x'), Some("end"))
+}

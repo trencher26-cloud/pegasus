@@ -72,7 +72,7 @@ decision by the project owner.
 | ID | Issue | Status |
 |---|---|---|
 | NATIVE-1 | Direct LLVM IR text emission only; the MLIR dialect and importer (same PIRB contract, same llvm-project commit) are not started. MLIR is not available in this build environment; CI provisions clang + MLIR from llvm-project `c13b7485b879` (PIR0.4.1). | Resolved by PIR0.5: dialect and importer (part 1), lowering through MLIR as a second native path (part 2, MLIR-2). |
-| NATIVE-2 | Subset: `f16`/`bf16`, `str`, raw pointers, regions and `extern` calls are refused as unsupported. | Expand behind the differential tests (enums done in PIR0.6a; `f32`, `f64` and `char` in PIR0.6b; function values in PIR0.6c). |
+| NATIVE-2 | Subset: `f16`/`bf16`, raw pointers, regions and `extern` calls are refused as unsupported. | Expand behind the differential tests (enums done in PIR0.6a; `f32`, `f64` and `char` in PIR0.6b; function values in PIR0.6c; `str` in PIR0.6d). |
 | NATIVE-3 | No backtrace on a trap (the interpreter prints one). | Needs debug info / unwinding. |
 | NATIVE-4 | No step limit natively (an interpreter test guard, not semantics); the 100 000-frame depth limit is enforced, on a 4 GiB reserved stack. | By design. |
 | NATIVE-5 | Windows native backend: first run on real CI (PR #1/#2). Fixed: Git Bash's `link` shadowing MSVC's (PowerShell steps), the runtime's CRT (static, to match clang's default `libcmt`), 128-bit division without compiler-rt (IR helper). Remaining differences: none known; tracked by the Windows CI job. | Closed when PR #2's Windows CI is green. |
@@ -91,6 +91,6 @@ decision by the project owner.
 |---|---|---|
 | MLIR-1 | Operations print in MLIR's generic form (`"pg.bin"(...) <{...}>`); custom assembly formats would be easier to read. | Open (cosmetic). |
 | MLIR-2 | Lowering `pg` to LLVM through MLIR, and the three-way differential test (interpreter, direct emitter, MLIR path). | Closed: implemented in PIR0.5, second part (`pegasus-mlir lower`, `pegasus build --backend=mlir`, `native_diff.py --mlir`); merged in PR #4. |
-| MLIR-4 | The lowering reproduces the direct emitter's native subset only (spec/native.md §2: no `f16`/`bf16`, `str`, externs). Extending the subset means extending both backends together, with the three-way test. | Open (with NATIVE subset growth). |
+| MLIR-4 | The lowering reproduces the direct emitter's native subset only (spec/native.md §2: no `f16`/`bf16`, externs). Extending the subset means extending both backends together, with the three-way test. | Open (with NATIVE subset growth). |
 | MLIR-5 | No MLIR optimization passes run before lowering; LLVM `-O2` does all optimization. Running canonicalization or custom `pg` passes first needs canonicalizers and folders for the dialect. | Open. |
 | MLIR-3 | The 128-bit division helper loops 128 times on every platform (review of PR #2); benchmark it, and consider a faster path where compiler-rt is available. | Open. |

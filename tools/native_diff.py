@@ -19,7 +19,7 @@ on which programs are outside the native subset. Sources of programs:
            whatever the frontend accepts and the backend supports must match
 
 Usage: tools/native_diff.py <pegasus> <pegasus-native> <runtime> [--mlir PEGASUS_MLIR]
-       [--intops N] [--floats N] [--random N] [--seed S] [--mutated FILE] [--clang CLANG] [--keep DIR]
+       [--intops N] [--floats N] [--strs N] [--random N] [--seed S] [--mutated FILE] [--clang CLANG] [--keep DIR]
 """
 import argparse, glob, os, random, subprocess, sys, tempfile
 from decimal import Decimal
@@ -29,21 +29,24 @@ NO_MAIN = "has no `fn main()`"
 # The outcomes each kind of program may have; anything else fails the test,
 # so a regression cannot quietly shrink coverage (review of PR #4).
 #   native:  the native corpus must build and match.
-#   run:     interpreter tests may be outside the native subset (both
-#            backends refusing them), nothing else.
+#   run:     must match, except the programs of RUN_UNSUPPORTED, which may be
+#            outside the native subset (both backends refusing them).
 #   intops:  generated within the subset, must match.
-#   floats:  generated within the subset, must match.
+#   floats, strs: generated within the subset, must match.
 #   random:  generated within the subset; the interpreter's step limit may
 #            stop one (not language semantics, spec/native.md §5).
 #   mutated: programs `pegasus check` accepted may also be outside the
 #            subset or have no main; any other interpreter rejection, and
 #            any timeout, fails.
+# tests/run programs outside the native subset, by design (DEFERRED).
+RUN_UNSUPPORTED = {"compose.peg"}  # NATIVE-9
 ALLOWED = {
     "native": {"match"},
     "run": {"match", "unsupported"},
     "intops": {"match"},
     "random": {"match", "step-limit"},
     "floats": {"match"},
+    "strs": {"match"},
     "mutated": {"match", "unsupported", "step-limit", "no-main"},
 }
 
@@ -206,6 +209,52 @@ def float_program(r):
             f"    (x, y, p(y, {lit(r.choice([3, -4, 2147483648, -2147483649, 65]) if r.random() < 0.2 else 5, 'i64')}), "
             f"[x < y, x != y], c, less(c, {ch()}), code(c), "
             f"{'x' if F == 'f64' else 'x as f64'})\n}}\n")
+
+
+def str_program(r):
+    """Random texts (shared prefixes, NUL, escapes, any script) compared,
+    ordered, matched, selected, stored and captured."""
+
+    def text():
+        n = r.choice([0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 33])
+        pick = r.random()
+        cs = []
+        for _ in range(n):
+            if pick < 0.6:
+                cs.append(ord(r.choice("ab")))
+            else:
+                c = r.choice([0, 9, 10, 13, 34, 39, 92, 123, 125, r.randint(0x20, 0x7e), r.randint(0x80, 0x7ff),
+                              r.randint(0x800, 0xffff), r.randint(0x10000, 0x10ffff)])
+                cs.append(0xfffd if 0xd800 <= c <= 0xdfff else c)
+        return cs
+
+    base = [text() for _ in range(6)]
+    for _ in range(4):  # near misses: a prefix, an extension, one changed character
+        b = list(r.choice(base))
+        k = r.random()
+        base.append(b[:-1] if k < 0.35 else b + [r.choice([0, 97, 0xe9])] if k < 0.7 else
+                    b[:-1] + [98] if b else [98])
+    show = lambda cs: '"' + "".join(f"\\u{{{c:X}}}" if c < 32 or c > 126 or c in (34, 92, 123, 125) else chr(c)
+                                    for c in cs) + '"'
+    lits = [show(b) for b in base]
+    arms, seen = [], set()
+    for k, x in enumerate(r.sample(lits, 5)):
+        if x not in seen:
+            seen.add(x)
+            arms.append(f"    {x} => {k},\n")
+    n = len(lits)
+    a = [r.choice(lits) for _ in range(6)]
+    return (f"enum E {{\n    N,\n    S(str),\n    P {{ a: str, b: u8 }},\n}}\n"
+            f"fn rel(a: str, b: str) -> [bool; 6] = [a < b, a <= b, a > b, a >= b, a == b, a != b]\n"
+            f"fn code(s: str) -> i32 = match s {{\n{''.join(arms)}    x if x < {r.choice(lits)} => 50,\n    _ => 99,\n}}\n"
+            f"fn mk(k: u8, s: str) -> E = match k {{\n    0 => E.N,\n    1 => E.S(s),\n    _ => E.P {{ a: s, b: k }},\n}}\n"
+            f"fn keep(s: str) -> fn(bool) -> str = (c) => if c {{ s }} else {{ {r.choice(lits)} }}\n"
+            f"fn main() -> ([[bool; 6]; 3], [i32; {n}], str, E, bool, bool, str) {{\n"
+            f"    let xs = [{', '.join(lits)}]\n    var codes = [0; {n}]\n    var best = xs[0]\n    var i: usize = 0\n"
+            f"    while i < {n} {{\n        codes[i] = code(xs[i])\n        if xs[i] {r.choice(['<', '>', '<=', '>='])} best {{ best = xs[i] }}\n"
+            f"        i += 1\n    }}\n    let k = keep({a[0]})\n"
+            f"    ([rel({a[1]}, {a[2]}), rel(best, {a[3]}), rel({a[4]}, xs[{r.randint(0, n - 1)}])], codes, best, "
+            f"mk({r.randint(0, 2)}, {a[5]}), ({a[1]}, 1) == ({a[2]}, 1), ({a[4]}, 1) != ({a[4]}, 1), k({r.choice(['true', 'false'])}))\n}}\n")
 
 
 class Gen:
@@ -376,6 +425,7 @@ def main():
     ap.add_argument("--intops", type=int, default=0)
     ap.add_argument("--random", type=int, default=0)
     ap.add_argument("--floats", type=int, default=0)
+    ap.add_argument("--strs", type=int, default=0)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--clang", default="clang")
     ap.add_argument("--keep")
@@ -388,7 +438,8 @@ def main():
     def tally(kind, st, detail, path, src=None):
         counts.setdefault(kind, {}).setdefault(st, 0)
         counts[kind][st] += 1
-        if st not in ALLOWED[kind]:
+        listed = kind != "run" or os.path.basename(path) in RUN_UNSUPPORTED
+        if st not in ALLOWED[kind] or (st == "unsupported" and not listed):
             bad.append(f"[{kind}] {path}: {st}: {detail}" + (f"\n----\n{src}----" if src else ""))
 
     for p in sorted(glob.glob(os.path.join(ROOT, "tests", "native", "*.peg"))):
@@ -411,6 +462,12 @@ def main():
         open(p, "w", encoding="utf-8").write(src)
         st, d = run.compare(p)
         tally("floats", st, d, f"flt{k}", src)
+    for k in range(a.strs):
+        src = str_program(r)
+        p = os.path.join(work, f"str{k}.peg")
+        open(p, "w", encoding="utf-8").write(src)
+        st, d = run.compare(p)
+        tally("strs", st, d, f"str{k}", src)
     for k in range(a.random):
         src = Gen(r).program()
         p = os.path.join(work, f"rand{k}.peg")

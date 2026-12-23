@@ -107,6 +107,7 @@ public:
     o << "declare void @pg_rt_print_str(ptr) nounwind\n";
     o << "declare void @pg_rt_print_float(double, i32) nounwind\n";
     o << "declare void @pg_rt_print_char(i32) nounwind\n";
+    o << "declare void @pg_rt_print_text(ptr, i64) nounwind\n";
     o << "declare double @pg_rt_pow(double, double) nounwind\n";
     o << "declare double @pg_rt_powi(double, i32) nounwind\n";
     o << "declare float @pg_rt_powif(float, i32) nounwind\n";
@@ -254,7 +255,7 @@ private:
       if (t->fty == FloatTy::F32) return "float";
       throw Unsupported("`f16` and `bf16`");
     case Type::Char: return "i32";  // a Unicode scalar value
-    case Type::Str: throw Unsupported("`str`");
+    case Type::Str: return "{ ptr, i64 }";  // bytes and length
     case Type::Enum: case Type::Fn: {
       std::string key;
       if (t->kind == Type::Fn) {
@@ -830,12 +831,67 @@ private:
     return nm;
   }
 
+  // pg.eq.str: equal lengths, then equal bytes. LLVM inlines it and expands
+  // `memcmp` against a literal into integer comparisons, so a `match` on
+  // strings costs a length test and a word compare per arm.
+  std::string str_eq_helper() {
+    if (helper_names_.insert("@pg.eq.str").second) {
+      decls_.insert("declare i32 @memcmp(ptr, ptr, i64) nounwind");
+      helpers_ +=
+          "define internal i1 @pg.eq.str({ ptr, i64 } %a, { ptr, i64 } %b) {\n"
+          "entry:\n"
+          "  %n = extractvalue { ptr, i64 } %a, 1\n"
+          "  %m = extractvalue { ptr, i64 } %b, 1\n"
+          "  %same = icmp eq i64 %n, %m\n"
+          "  br i1 %same, label %bytes, label %differ\n"
+          "bytes:\n"
+          "  %p = extractvalue { ptr, i64 } %a, 0\n"
+          "  %q = extractvalue { ptr, i64 } %b, 0\n"
+          "  %c = call i32 @memcmp(ptr %p, ptr %q, i64 %m)\n"
+          "  %r = icmp eq i32 %c, 0\n"
+          "  ret i1 %r\n"
+          "differ:\n"
+          "  ret i1 false\n"
+          "}\n\n";
+    }
+    return "@pg.eq.str";
+  }
+  // pg.cmp.str: byte order, a prefix first; negative, zero or positive.
+  std::string str_cmp_helper() {
+    if (helper_names_.insert("@pg.cmp.str").second) {
+      decls_.insert("declare i32 @memcmp(ptr, ptr, i64) nounwind");
+      helpers_ +=
+          "define internal i32 @pg.cmp.str({ ptr, i64 } %a, { ptr, i64 } %b) {\n"
+          "entry:\n"
+          "  %p = extractvalue { ptr, i64 } %a, 0\n"
+          "  %q = extractvalue { ptr, i64 } %b, 0\n"
+          "  %n = extractvalue { ptr, i64 } %a, 1\n"
+          "  %m = extractvalue { ptr, i64 } %b, 1\n"
+          "  %shorter = icmp ult i64 %n, %m\n"
+          "  %longer = icmp ugt i64 %n, %m\n"
+          "  %min = select i1 %shorter, i64 %n, i64 %m\n"
+          "  %c = call i32 @memcmp(ptr %p, ptr %q, i64 %min)\n"
+          "  %l = zext i1 %longer to i32\n"
+          "  %len = select i1 %shorter, i32 -1, i32 %l\n"
+          "  %same = icmp eq i32 %c, 0\n"
+          "  %r = select i1 %same, i32 %len, i32 %c\n"
+          "  ret i32 %r\n"
+          "}\n\n";
+    }
+    return "@pg.cmp.str";
+  }
+
   // Structural equality of two values of type t (an i1 operand).
   std::string equal(const std::string &a, const std::string &b, const TypeP &t) {
     switch (t->kind) {
     case Type::Float: {
       auto r = fresh();
       emit(r + " = fcmp oeq " + ty(t) + " " + a + ", " + b);
+      return r;
+    }
+    case Type::Str: {
+      auto r = fresh();
+      emit(r + " = call i1 " + str_eq_helper() + "({ ptr, i64 } " + a + ", { ptr, i64 } " + b + ")");
       return r;
     }
     case Type::Int: case Type::Bool: case Type::Char: {
@@ -889,6 +945,13 @@ private:
       }
       auto e = equal(opnd(i.a), opnd(i.b), t);
       emit(r + " = xor i1 " + e + ", " + (i.cop == CmpOp::Eq ? "false" : "true"));
+      return;
+    }
+    if (t->kind == Type::Str) {
+      const char *p = i.cop == CmpOp::Lt ? "slt" : i.cop == CmpOp::Le ? "sle" : i.cop == CmpOp::Gt ? "sgt" : "sge";
+      auto c = fresh();
+      emit(c + " = call i32 " + str_cmp_helper() + "(" + typed(i.a) + ", " + typed(i.b) + ")");
+      emit(r + " = icmp " + p + " i32 " + c + ", 0");
       return;
     }
     // `bool` has no ordering (spec/semantics.md §6); the verifier rejects it.
@@ -990,7 +1053,6 @@ private:
     auto rty = [&] { return vty(i.result); };
     switch (i.op) {
     case Op::Const:
-      if (i.c.kind == Const::Str) throw Unsupported("string constants");
       ty(vty(i.result));  // refuses `f16` and `bf16`
       return;             // literal operand
     case Op::Bin: bin(i); return;
@@ -1150,6 +1212,8 @@ private:
         std::string &o = fx.op.at(i.result);
         o = "%v" + std::to_string(i.result);
         if (i.op == Op::Const && i.c.kind == Const::Int) o = lit(i.c.bits, bits(i.c.ity));
+        if (i.op == Op::Const && i.c.kind == Const::Str)
+          o = "{ ptr " + str(i.c.s) + ", i64 " + std::to_string(i.c.s.size()) + " }";
         if (i.op == Op::Const && i.c.kind == Const::Char) o = std::to_string(i.c.ch);
         if (i.op == Op::Const && i.c.kind == Const::Float) o = flit(i.c.fbits, i.c.fty);
         if (i.op == Op::Const && i.c.kind == Const::Bool) o = i.c.b ? "true" : "false";
@@ -1277,6 +1341,13 @@ private:
       return;
     }
     case Type::Char: emit("call void @pg_rt_print_char(i32 " + v + ")"); return;
+    case Type::Str: {
+      auto p = fresh(), n = fresh();
+      emit(p + " = extractvalue { ptr, i64 } " + v + ", 0");
+      emit(n + " = extractvalue { ptr, i64 } " + v + ", 1");
+      emit("call void @pg_rt_print_text(ptr " + p + ", i64 " + n + ")");
+      return;
+    }
     case Type::Tuple: case Type::Array: case Type::Struct: {
       std::vector<TypeP> fs;
       if (t->kind == Type::Array) {
