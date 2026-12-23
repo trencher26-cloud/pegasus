@@ -5,6 +5,7 @@
 // printed in the interpreter's format.
 #include "emit_llvm.hpp"
 
+#include <cstring>
 #include <map>
 #include <set>
 #include <sstream>
@@ -103,6 +104,11 @@ public:
     o << "declare void @pg_rt_trap_index(i64, i64, i64) noreturn nounwind\n";
     o << "declare void @pg_rt_print_int(i64, i64, i32) nounwind\n";
     o << "declare void @pg_rt_print_str(ptr) nounwind\n";
+    o << "declare void @pg_rt_print_float(double, i32) nounwind\n";
+    o << "declare void @pg_rt_print_char(i32) nounwind\n";
+    o << "declare double @pg_rt_pow(double, double) nounwind\n";
+    o << "declare double @pg_rt_powi(double, i32) nounwind\n";
+    o << "declare float @pg_rt_powif(float, i32) nounwind\n";
     o << "declare void @pg_rt_run(ptr) nounwind\n";
     o << "@pg_rt_depth = external global i64\n";
     for (auto &d : decls_) o << d << "\n";
@@ -170,8 +176,11 @@ private:
     }
     case Type::Array: return "[" + std::to_string(t->len) + " x " + ty(t->inner, depth + 1) + "]";
     case Type::Ref: ty(t->inner, depth + 1); return "ptr";
-    case Type::Float: throw Unsupported("floating-point types");
-    case Type::Char: throw Unsupported("`char`");
+    case Type::Float:
+      if (t->fty == FloatTy::F64) return "double";
+      if (t->fty == FloatTy::F32) return "float";
+      throw Unsupported("`f16` and `bf16`");
+    case Type::Char: return "i32";  // a Unicode scalar value
     case Type::Str: throw Unsupported("`str`");
     case Type::Enum: {
       // { tag, payload of variant 0, payload of variant 1, ... }
@@ -312,6 +321,85 @@ private:
     return t->inner;
   }
 
+  // ---- floating-point arithmetic (IEEE 754, never fast-math)
+
+  // LLVM literal of a float constant: the bits of the value as a double. An
+  // `f32` constant is rounded to its type first (the interpreter's `as f32`).
+  static std::string flit(u64 bits, FloatTy t) {
+    if (t == FloatTy::F32) {
+      double d;
+      std::memcpy(&d, &bits, sizeof d);
+      d = static_cast<float>(d);
+      std::memcpy(&bits, &d, sizeof d);
+    }
+    static const char *hex = "0123456789ABCDEF";
+    std::string s = "0x";
+    for (int k = 60; k >= 0; k -= 4) s.push_back(hex[(bits >> k) & 15]);
+    return s;
+  }
+
+  void float_bin(const Inst &i) {
+    const TypeP &t = vty(i.a), &bt = vty(i.b);
+    std::string T = ty(t), r = opnd(i.result), a = opnd(i.a), b = opnd(i.b);
+    bool f32 = t->fty == FloatTy::F32;
+    if (i.ov != Ov::Trap) inconsistent("overflow mode on floats");
+    // `%` and `**` are computed in f64 and rounded, as the interpreter does.
+    auto wide = [&](const std::string &v) {
+      if (!f32) return v;
+      auto w = fresh();
+      emit(w + " = fpext float " + v + " to double");
+      return w;
+    };
+    auto narrow = [&](const std::string &rhs) {
+      auto w = f32 ? fresh() : r;
+      emit(w + " = " + rhs);
+      if (f32) emit(r + " = fptrunc double " + w + " to float");
+    };
+    switch (i.bop) {
+    case BinOp::Add: emit(r + " = fadd " + T + " " + a + ", " + b); return;
+    case BinOp::Sub: emit(r + " = fsub " + T + " " + a + ", " + b); return;
+    case BinOp::Mul: emit(r + " = fmul " + T + " " + a + ", " + b); return;
+    case BinOp::Div: emit(r + " = fdiv " + T + " " + a + ", " + b); return;
+    case BinOp::Rem: {
+      auto x = wide(a), y = wide(b);
+      narrow("frem double " + x + ", " + y);
+      return;
+    }
+    case BinOp::Pow: {
+      if (bt->kind == Type::Float) {
+        auto x = wide(a), y = wide(b);
+        narrow("call double @pg_rt_pow(double " + x + ", double " + y + ")");
+        return;
+      }
+      if (bt->kind != Type::Int) inconsistent("exponent type");
+      unsigned w = bits(bt->ity);
+      bool sg = is_signed(bt->ity);
+      std::string B = ty(bt), e = b;
+      if (w >= 32) {
+        // The exponent must fit an i32.
+        auto n = w == 32 ? b : fresh();
+        if (w > 32) emit(n + " = trunc " + B + " " + b + " to i32");
+        auto ok = fresh();
+        if (sg) {
+          auto back = w == 32 ? b : fresh();
+          if (w > 32) emit(back + " = sext i32 " + n + " to " + B);
+          emit(ok + " = icmp eq " + B + " " + back + ", " + b);
+        } else {
+          emit(ok + " = icmp ule " + B + " " + b + ", 2147483647");
+        }
+        check(ok, trap_call("float exponent out of range for powi"));
+        e = n;
+      } else {
+        e = fresh();
+        emit(e + " = " + (sg ? "sext " : "zext ") + B + " " + b + " to i32");
+      }
+      emit(r + " = call " + T + (f32 ? " @pg_rt_powif(" : " @pg_rt_powi(") + T + " " + a + ", i32 " + e + ")");
+      return;
+    }
+    default: inconsistent("bitwise operation on floats");
+    }
+  }
+
   // ---- integer arithmetic
 
   void bin(const Inst &i) {
@@ -322,6 +410,7 @@ private:
       emit(r + " = " + o + " i1 " + opnd(i.a) + ", " + opnd(i.b));
       return;
     }
+    if (t->kind == Type::Float) return float_bin(i);
     if (t->kind != Type::Int) throw Unsupported("non-integer arithmetic");
     unsigned w = bits(t->ity);
     bool sg = is_signed(t->ity);
@@ -626,7 +715,12 @@ private:
   // Structural equality of two values of type t (an i1 operand).
   std::string equal(const std::string &a, const std::string &b, const TypeP &t) {
     switch (t->kind) {
-    case Type::Int: case Type::Bool: {
+    case Type::Float: {
+      auto r = fresh();
+      emit(r + " = fcmp oeq " + ty(t) + " " + a + ", " + b);
+      return r;
+    }
+    case Type::Int: case Type::Bool: case Type::Char: {
       auto r = fresh();
       emit(r + " = icmp eq " + ty(t) + " " + a + ", " + b);
       return r;
@@ -664,8 +758,14 @@ private:
   void cmp(const Inst &i) {
     const TypeP &t = vty(i.a);
     std::string r = opnd(i.result);
+    if (t->kind == Type::Float) {
+      // Ordered comparisons: false when an operand is NaN, except `!=`.
+      static const char *const p[] = {"oeq", "une", "olt", "ole", "ogt", "oge"};
+      emit(r + " = fcmp " + p[static_cast<int>(i.cop)] + " " + ty(t) + " " + opnd(i.a) + ", " + opnd(i.b));
+      return;
+    }
     if (i.cop == CmpOp::Eq || i.cop == CmpOp::Ne) {
-      if (t->kind == Type::Int || t->kind == Type::Bool) {
+      if (t->kind == Type::Int || t->kind == Type::Bool || t->kind == Type::Char) {
         emit(r + " = icmp " + (i.cop == CmpOp::Eq ? "eq " : "ne ") + ty(t) + " " + opnd(i.a) + ", " + opnd(i.b));
         return;
       }
@@ -675,8 +775,8 @@ private:
     }
     // `bool` has no ordering (spec/semantics.md §6); the verifier rejects it.
     if (t->kind == Type::Bool) inconsistent("ordering comparison on bool");
-    if (t->kind != Type::Int) throw Unsupported("ordering on this type");
-    bool sg = is_signed(t->ity);
+    if (t->kind != Type::Int && t->kind != Type::Char) throw Unsupported("ordering on this type");
+    bool sg = t->kind == Type::Int && is_signed(t->ity);
     const char *p = "";
     switch (i.cop) {
     case CmpOp::Lt: p = sg ? "slt" : "ult"; break;
@@ -694,6 +794,10 @@ private:
     case UnOp::Not: emit(r + " = xor i1 " + a + ", true"); return;
     case UnOp::BitNot: emit(r + " = xor " + ty(t) + " " + a + ", -1"); return;
     case UnOp::Neg: {
+      if (t->kind == Type::Float) {
+        emit(r + " = fneg " + ty(t) + " " + a);
+        return;
+      }
       if (t->kind != Type::Int) throw Unsupported("non-integer negation");
       unsigned w = bits(t->ity);
       std::string T = ty(t);
@@ -716,6 +820,19 @@ private:
     const TypeP &from = vty(i.a);
     const TypeP &to = i.to;
     std::string r = opnd(i.result);
+    if (to->kind == Type::Float) {  // exact by the verifier's losslessness rule
+      if (from->kind == Type::Float)
+        emit(r + " = " + "fpext " + ty(from) + " " + opnd(i.a) + " to " + ty(to));
+      else if (from->kind == Type::Int)
+        emit(r + " = " + (is_signed(from->ity) ? "sitofp " : "uitofp ") + ty(from) + " " + opnd(i.a) + " to " + ty(to));
+      else inconsistent("cast to a float");
+      return;
+    }
+    if (to->kind == Type::Char) {
+      if (from->kind != Type::Int || from->ity != IntTy::U8) inconsistent("cast to `char`");
+      emit(r + " = zext i8 " + opnd(i.a) + " to i32");
+      return;
+    }
     if (to->kind != Type::Int) throw Unsupported("cast to a non-integer type");
     unsigned tw = bits(to->ity);
     std::string T = ty(to);
@@ -723,11 +840,12 @@ private:
       emit(r + " = zext i1 " + opnd(i.a) + " to " + T);
       return;
     }
-    if (from->kind != Type::Int) throw Unsupported("cast from this type");
-    unsigned fw = bits(from->ity);
+    if (from->kind != Type::Int && from->kind != Type::Char) throw Unsupported("cast from this type");
+    unsigned fw = from->kind == Type::Char ? 32 : bits(from->ity);
     if (fw == tw) emit(r + " = add " + T + " " + opnd(i.a) + ", 0");
     else if (fw > tw) emit(r + " = trunc " + ty(from) + " " + opnd(i.a) + " to " + T);
-    else emit(r + " = " + (is_signed(from->ity) ? "sext " : "zext ") + ty(from) + " " + opnd(i.a) + " to " + T);
+    else emit(r + " = " + (from->kind == Type::Int && is_signed(from->ity) ? "sext " : "zext ") + ty(from) + " " +
+              opnd(i.a) + " to " + T);
   }
 
   // Build an aggregate of type t from element operands.
@@ -754,9 +872,9 @@ private:
     auto rty = [&] { return vty(i.result); };
     switch (i.op) {
     case Op::Const:
-      if (i.c.kind == Const::Int || i.c.kind == Const::Bool) return;  // literal operand
-      throw Unsupported(i.c.kind == Const::Float ? "floating-point constants"
-                        : i.c.kind == Const::Char ? "`char` constants" : "string constants");
+      if (i.c.kind == Const::Str) throw Unsupported("string constants");
+      ty(vty(i.result));  // refuses `f16` and `bf16`
+      return;             // literal operand
     case Op::Bin: bin(i); return;
     case Op::Un: un(i); return;
     case Op::Cmp: cmp(i); return;
@@ -901,6 +1019,8 @@ private:
         std::string &o = fx.op.at(i.result);
         o = "%v" + std::to_string(i.result);
         if (i.op == Op::Const && i.c.kind == Const::Int) o = lit(i.c.bits, bits(i.c.ity));
+        if (i.op == Op::Const && i.c.kind == Const::Char) o = std::to_string(i.c.ch);
+        if (i.op == Op::Const && i.c.kind == Const::Float) o = flit(i.c.fbits, i.c.fty);
         if (i.op == Op::Const && i.c.kind == Const::Bool) o = i.c.b ? "true" : "false";
         bool empty = ((i.op == Op::Tuple || i.op == Op::Struct || i.op == Op::Array) && i.args.empty()) ||
                      (i.op == Op::Repeat && i.n == 0);
@@ -1016,6 +1136,16 @@ private:
       emit("call void @pg_rt_print_str(ptr " + p + ")");
       return;
     }
+    case Type::Float: {
+      std::string d = v;
+      if (t->fty == FloatTy::F32) {
+        d = fresh();
+        emit(d + " = fpext float " + v + " to double");
+      }
+      emit("call void @pg_rt_print_float(double " + d + ", i32 " + (t->fty == FloatTy::F32 ? "1" : "0") + ")");
+      return;
+    }
+    case Type::Char: emit("call void @pg_rt_print_char(i32 " + v + ")"); return;
     case Type::Tuple: case Type::Array: case Type::Struct: {
       std::vector<TypeP> fs;
       if (t->kind == Type::Array) {

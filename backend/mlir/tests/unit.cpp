@@ -373,15 +373,15 @@ int main() {
     pir::Module m = programWithLoopToEntry();
     pir::Func &mf = m.funcs[1];
     auto ch = std::make_shared<pir::Type>();
-    ch->kind = pir::Type::Char;
+    ch->kind = pir::Type::Str;
     mf.values.push_back(ch);
     pir::Block dead;
     pir::Inst c;
     c.has_result = true;
     c.result = 2;
     c.op = pir::Op::Const;
-    c.c.kind = pir::Const::Char;
-    c.c.ch = 'x';
+    c.c.kind = pir::Const::Str;
+    c.c.s = "x";
     dead.insts = {c};
     dead.term.kind = pir::Term::Trap;
     dead.term.msg = "never";
@@ -389,7 +389,7 @@ int main() {
     auto lm = pg::importModule(lctx, m);
     CHECK(mlir::succeeded(mlir::verify(*lm)), "the module with a dead block verifies");
     auto r = pg::lowerToLLVM(*lm);
-    CHECK(r.status == pg::LowerStatus::Unsupported && r.message == "`char` constants",
+    CHECK(r.status == pg::LowerStatus::Unsupported && r.message == "string constants",
           "an unsupported operation in an unreachable block is refused");
   }
   {

@@ -133,6 +133,13 @@ determined is T050. There are **no implicit conversions** (T001/T002);
 | `&& \|\| !` | bool (`!` on an integer: T092, "use `~`") | bool |
 | unary `-` / `+` / `~` | signed int or float / number / integer | operand type |
 
+`x ** n` with a float `x` and an integer `n` is repeated squaring in the type
+of `x`: with `acc = 1` and `e = |n|`, while bits of `e` remain, multiply `acc`
+by `x` if the lowest bit is set, shift `e` right, and square `x` if bits
+remain; the result is `acc`, or `1 / acc` when `n < 0`. This fixes the
+rounding on every platform. An exponent outside `i32` traps. With a float
+exponent the result is the platform's `pow`.
+
 Violations are T003. Integer literals out of range for their final type
 are T091.
 

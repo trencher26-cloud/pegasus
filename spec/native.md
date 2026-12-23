@@ -32,8 +32,8 @@ native backend yet: …") — never translated approximately.
 
 | Supported | Not yet (refused) |
 |---|---|
-| all integer types (`isize`/`usize` are 64-bit), `bool`, tuples (unit included), structs, enums, arrays, references `&T` / `&var T` | floats, `char`, `str`, function values and closures, raw pointers, regions |
-| constants, all binary and unary integer operations with trap / wrap / sat modes, `**`, shifts, comparisons (structural equality on tuples, structs, enums and arrays up to 1 024 elements), lossless integer casts and `bool` → integer | `extern` calls, `call_indirect`, `closure` |
+| all integer types (`isize`/`usize` are 64-bit), `f32`, `f64`, `bool`, `char`, tuples (unit included), structs, enums, arrays, references `&T` / `&var T` | `f16`, `bf16` (the interpreter does not implement them either), `str`, function values and closures, raw pointers, regions |
+| constants, all binary and unary integer operations with trap / wrap / sat modes, `**`, shifts, comparisons (structural equality on tuples, structs, enums and arrays up to 1 024 elements), float arithmetic, comparisons and `**`, all lossless casts | `extern` calls, `call_indirect`, `closure` |
 | slots, `load`/`store`/`move`/`drop` with field and (bounds-checked) index paths; `borrow`, reborrow, `load`/`store` through references | |
 | aggregates, `repeat`, `extract`, `extract_index`; `variant`, `tag`, `variant_field`; direct calls; `br`, `cond_br`, `switch`, `ret`, `trap`, `unreachable` | |
 
@@ -52,6 +52,14 @@ The native code reproduces the reference interpreter (spec/pir.md §5):
   shift-subtract division) instead of LLVM's `i128` `div`/`rem`, which
   lower to compiler-rt calls (`__divti3`, …) that MSVC's runtime lacks; the
   same code runs on every platform.
+- **Floats** — IEEE 754 binary32 / binary64, never with fast-math flags.
+  `+ - * /` are the LLVM operations; `%` (C `fmod`) and `**` with a float
+  exponent (the C library's `pow`) are computed in `f64` and rounded, as in
+  the interpreter. `**` with an integer exponent is repeated squaring in the
+  base's own type (spec/semantics.md §4), by a runtime function that repeats
+  the interpreter's operations one for one; an exponent outside `i32` traps.
+  Comparisons with NaN are false, except `!=`.
+- **`char`** — an `i32` holding a Unicode scalar value, compared unsigned.
 - **Places and references** — slots are stack allocations; a reference is
   the address of a place; `inout` writes reach the caller's storage. The
   verifier's provenance rule guarantees no reference outlives its frame, so
@@ -79,6 +87,11 @@ The native code reproduces the reference interpreter (spec/pir.md §5):
 
 `pg_rt_trap`, `pg_rt_trap_shift`, `pg_rt_trap_index` (messages with
 run-time values), `pg_rt_print_int` (128-bit decimal), `pg_rt_print_str`,
+`pg_rt_print_float` (the shortest decimal that reads back, as Rust's `{:?}`;
+it rounds the exact expansion itself, because C libraries round ties
+differently), `pg_rt_print_char` (escapes from a table generated from Rust's,
+kept in sync by `compiler/pir/tests/unicode_table.rs`), `pg_rt_pow`,
+`pg_rt_powi`, `pg_rt_powif`,
 the call-depth counter `pg_rt_depth`, and `pg_rt_run`, which runs the
 program on a thread with a 4 GiB reserved stack. Every function checks the
 depth counter against **100 000 frames**, the interpreter's limit, and traps
@@ -87,6 +100,9 @@ past it.
 
 ## 5. Differences from the interpreter
 
+- `**` with a **float exponent** calls the platform's `pow` on both sides.
+  Its last digit may differ between platforms; the interpreter and native
+  code agree on one machine.
 - The interpreter's **step limit** guards tests against runaway loops; it
   is not language semantics. Native code has none: a program the
   interpreter stops at the step limit runs on natively.
@@ -101,7 +117,8 @@ past it.
 program, the interpreter and the native executable: stdout, exit status
 and the trap message must be identical. Sources: `tests/native/*.peg`
 (must all build), `tests/run/*.peg` (build or be refused as unsupported),
-random single integer operations over all types and operators, generated
+random single integer operations over all types and operators, random `f32` /
+`f64` / `char` programs, generated
 programs (functions, `inout` parameters, borrowed returns, structs, enums, arrays,
 loops, branches, mixed overflow modes) and, with `--mutated`, fuzzing
 corpora.

@@ -19,9 +19,10 @@ on which programs are outside the native subset. Sources of programs:
            whatever the frontend accepts and the backend supports must match
 
 Usage: tools/native_diff.py <pegasus> <pegasus-native> <runtime> [--mlir PEGASUS_MLIR]
-       [--intops N] [--random N] [--seed S] [--mutated FILE] [--clang CLANG] [--keep DIR]
+       [--intops N] [--floats N] [--random N] [--seed S] [--mutated FILE] [--clang CLANG] [--keep DIR]
 """
 import argparse, glob, os, random, subprocess, sys, tempfile
+from decimal import Decimal
 
 NO_MAIN = "has no `fn main()`"
 
@@ -31,6 +32,7 @@ NO_MAIN = "has no `fn main()`"
 #   run:     interpreter tests may be outside the native subset (both
 #            backends refusing them), nothing else.
 #   intops:  generated within the subset, must match.
+#   floats:  generated within the subset, must match.
 #   random:  generated within the subset; the interpreter's step limit may
 #            stop one (not language semantics, spec/native.md §5).
 #   mutated: programs `pegasus check` accepted may also be outside the
@@ -41,6 +43,7 @@ ALLOWED = {
     "run": {"match", "unsupported"},
     "intops": {"match"},
     "random": {"match", "step-limit"},
+    "floats": {"match"},
     "mutated": {"match", "unsupported", "step-limit", "no-main"},
 }
 
@@ -64,7 +67,7 @@ class Runner:
         """Returns (status, detail): 'match', 'unsupported' (both backends refuse it), 'step-limit'
         (the interpreter's guard stopped it), 'no-main', 'rejected' or 'MISMATCH'."""
         self.n += 1
-        i = subprocess.run([self.a.pegasus, "run", path], capture_output=True, text=True, timeout=120)
+        i = subprocess.run([self.a.pegasus, "run", path], capture_output=True, encoding="utf-8", timeout=120)
         if i.returncode not in (0, 101):
             if NO_MAIN in i.stderr:
                 return "no-main", ""
@@ -78,7 +81,7 @@ class Runner:
         for be in self.backends:
             exe = os.path.join(self.dir, f"prog{self.n}.{be}" + (".exe" if os.name == "nt" else ""))
             b = subprocess.run([self.a.pegasus, "build", f"--backend={be}", path, exe], capture_output=True,
-                               text=True, timeout=300, env=self.env)
+                               encoding="utf-8", timeout=300, env=self.env)
             if b.returncode != 0:
                 if "not supported by the native backend yet" in b.stderr:
                     results[be] = ("unsupported", b.stderr.strip())
@@ -87,7 +90,7 @@ class Runner:
                 results[be] = ("MISMATCH", f"{be}: build failed ({b.returncode}): {b.stderr.strip()[:2000]}"
                                f"{chr(10) + b.stdout.strip()[:2000] if b.stdout.strip() else ''}")
                 continue
-            n = subprocess.run([exe], capture_output=True, text=True, timeout=120)
+            n = subprocess.run([exe], capture_output=True, encoding="utf-8", timeout=120)
             if not self.a.keep:
                 os.remove(exe)
             if i.stdout == n.stdout and i.returncode == n.returncode and first(i.stderr) == first(n.stderr):
@@ -148,6 +151,61 @@ def intop_program(r):
     # Operands come through parameters so nothing is constant-folded away.
     return (f"fn op(a: {t}, b: {bt}) -> {t} = a {op} b\n"
             f"fn main() -> {t} = op({lit(a, t)}, {lit(b, bt)})\n")
+
+
+def float_program(r):
+    """Random float and `char` expressions (f32 or f64) over parameters, with
+    special values, `%`, `**`, casts and comparisons."""
+    F = r.choice(["f64", "f32"])
+
+    def flit():
+        c = r.random()
+        if c < 0.3:
+            v = r.choice([0.0, 1.0, 0.1, 2.0, 0.5, 3.0, 1e-7, 1e16, 1e10, 0.0001, 1e-30, 1e30, 16777217.0])
+        elif c < 0.6:
+            v = round(r.uniform(-1000, 1000), r.randint(1, 6))
+        elif c < 0.8:
+            v = r.uniform(-1, 1)
+        else:
+            v = r.uniform(1, 10) * 10.0 ** r.randint(*((-30, 30) if F == "f32" else (-290, 290)))
+        digits = f"{Decimal(repr(abs(v))):f}"
+        text = digits if "." in digits else digits + ".0"
+        return f"(-{text}{F})" if v < 0 or r.random() < 0.05 else f"{text}{F}"
+
+    def expr(d=0):
+        c = r.random()
+        if d > 3 or c < 0.25:
+            return r.choice(["a", "b", "c", flit()])
+        if c < 0.7:
+            return f"({expr(d + 1)} {r.choice(['+', '-', '*', '/', '%', '+', '*'])} {expr(d + 1)})"
+        if c < 0.8:
+            return f"({expr(d + 1)} ** {r.choice(['n', '2', '3', '(-2i32)', '7u8', '0', '11i64'])})"
+        if c < 0.86:
+            return f"({expr(d + 1)} ** {expr(d + 1)})"
+        if c < 0.92:
+            return f"(-{expr(d + 1)})"
+        op = r.choice(["<", "<=", ">", ">=", "==", "!="])
+        return f"(if ({expr(d + 1)} {op} {expr(d + 1)}) {{ {expr(d + 1)} }} else {{ {expr(d + 1)} }})"
+
+    def ch():
+        while True:
+            c = r.choice([r.randint(0x20, 0x7e), r.randint(0, 0x10ffff), r.randint(0xa0, 0x3000)])
+            if not 0xd800 <= c <= 0xdfff:
+                return f"'\\u{{{c:X}}}'"
+
+    n = r.choice([0, 1, -1, 2, 5, -7, 31, 100, -300, 2147483647, -2147483647])
+    return (f"fn f(a: {F}, b: {F}, c: {F}, n: i32) -> {F} = {expr()}\n"
+            f"fn g(a: {F}, b: {F}, c: {F}, n: i32) -> {F} = {expr()}\n"
+            f"fn p(a: {F}, n: i64) -> {F} = a ** n\n"
+            f"fn less(x: char, y: char) -> [bool; 3] = [x < y, x == y, x >= y]\n"
+            f"fn code(x: char) -> (u32, i64) = (x as u32, x as i64)\n"
+            f"fn main() -> ({F}, {F}, {F}, [bool; 2], char, [bool; 3], (u32, i64), f64) {{\n"
+            f"    let x = f({flit()}, {flit()}, {flit()}, {lit(n, 'i32')})\n"
+            f"    let y = g(x, {flit()}, {flit()}, {lit(n, 'i32')})\n"
+            f"    let c = {ch()}\n"
+            f"    (x, y, p(y, {lit(r.choice([3, -4, 2147483648, -2147483649, 65]) if r.random() < 0.2 else 5, 'i64')}), "
+            f"[x < y, x != y], c, less(c, {ch()}), code(c), "
+            f"{'x' if F == 'f64' else 'x as f64'})\n}}\n")
 
 
 class Gen:
@@ -305,6 +363,7 @@ def main():
     ap.add_argument("runtime")
     ap.add_argument("--intops", type=int, default=0)
     ap.add_argument("--random", type=int, default=0)
+    ap.add_argument("--floats", type=int, default=0)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--clang", default="clang")
     ap.add_argument("--keep")
@@ -331,13 +390,19 @@ def main():
     for k in range(a.intops):
         src = intop_program(r)
         p = os.path.join(work, f"op{k}.peg")
-        open(p, "w").write(src)
+        open(p, "w", encoding="utf-8").write(src)
         st, d = run.compare(p)
         tally("intops", st, d, f"op{k}", src)
+    for k in range(a.floats):
+        src = float_program(r)
+        p = os.path.join(work, f"flt{k}.peg")
+        open(p, "w", encoding="utf-8").write(src)
+        st, d = run.compare(p)
+        tally("floats", st, d, f"flt{k}", src)
     for k in range(a.random):
         src = Gen(r).program()
         p = os.path.join(work, f"rand{k}.peg")
-        open(p, "w").write(src)
+        open(p, "w", encoding="utf-8").write(src)
         st, d = run.compare(p)
         tally("random", st, d, f"rand{k}", src)
     if a.mutated:
