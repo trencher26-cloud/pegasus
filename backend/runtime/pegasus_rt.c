@@ -10,8 +10,11 @@
 #else
 #include <pthread.h>
 #endif
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+#include "pegasus_rt_unicode.h"
 
 static void udec(uint64_t lo, uint64_t hi, char *out) {
   char tmp[48];
@@ -48,6 +51,136 @@ void pg_rt_print_int(uint64_t lo, uint64_t hi, int32_t is_signed) {
 }
 
 void pg_rt_print_str(const char *s) { fputs(s, stdout); }
+
+/* Significant digits of the exact decimal expansion of any double. */
+#define PG_RT_EXACT 767
+
+/* Does 0.DIGITS (n digits) x 10^(exp+1) read back as v, in its own type? */
+static int reads_back(const char *digits, int n, int exp, double v, int32_t is_f32) {
+  char buf[48];
+  snprintf(buf, sizeof buf, "%.*se%d", n, digits, exp - n + 1);
+  return is_f32 ? strtof(buf, NULL) == (float)v : strtod(buf, NULL) == v;
+}
+
+/* The next n-digit decimal up. */
+static void next_up(char *digits, int n, int *exp) {
+  int i = n - 1;
+  while (i >= 0 && digits[i] == '9') digits[i--] = '0';
+  if (i >= 0) { ++digits[i]; return; }
+  digits[0] = '1';
+  ++*exp;
+}
+
+/* Print a float as the interpreter does (Rust's `{:?}`): the shortest digits
+ * that read back as the same value, the closest such decimal if there are
+ * several (a tie goes up); in scientific form below 1e-4 and from 1e16 up.
+ * An `f32` arrives widened, which is exact. The rounding is done here, on
+ * the exact expansion, because C libraries round ties differently. */
+void pg_rt_print_float(double v, int32_t is_f32) {
+  char exact[PG_RT_EXACT + 16], digits[24];
+  int n, exp, exp10;
+  if (v != v) { fputs("NaN", stdout); return; }
+  if (signbit(v)) { fputc('-', stdout); v = -v; }
+  if (v > 1.7976931348623157e308) { fputs("inf", stdout); return; }
+  if (v == 0) { fputs("0.0", stdout); return; }
+  snprintf(exact, sizeof exact, "%.*e", PG_RT_EXACT - 1, v); /* d.ddd...e[+-]xx */
+  exp10 = atoi(strchr(exact, 'e') + 1);
+  memmove(exact + 1, exact + 2, PG_RT_EXACT - 1); /* drop the point */
+  for (n = 1;; ++n) {
+    int up = exact[n] >= '5';
+    exp = exp10;
+    memcpy(digits, exact, (size_t)n);
+    if (up) next_up(digits, n, &exp);
+    if (n == 17 || reads_back(digits, n, exp, v, is_f32)) break;
+    /* At a power of two the values below are twice as close as those above,
+     * so the closest decimal can miss from below while the next one up,
+     * further away, still reads back. */
+    if (!up) {
+      next_up(digits, n, &exp);
+      if (reads_back(digits, n, exp, v, is_f32)) break;
+    }
+  }
+  while (n > 1 && digits[n - 1] == '0') --n;
+  digits[n] = 0;
+  /* The thresholds are values of the float's own type. */
+  if (v < (is_f32 ? (double)1e-4f : 1e-4) || v >= (is_f32 ? (double)1e16f : 1e16)) {
+    fputc(digits[0], stdout);
+    if (n > 1) printf(".%s", digits + 1);
+    printf("e%d", exp);
+  } else if (exp < 0) {
+    fputs("0.", stdout);
+    for (int i = -1; i > exp; --i) fputc('0', stdout);
+    fputs(digits, stdout);
+  } else {
+    for (int i = 0; i <= exp; ++i) fputc(i < n ? digits[i] : '0', stdout);
+    printf(".%s", n > exp + 1 ? digits + exp + 1 : "0");
+  }
+}
+
+/* Print a char as the interpreter does (Rust's `{:?}`), in UTF-8. */
+void pg_rt_print_char(uint32_t c) {
+  size_t lo = 0, hi = sizeof pg_rt_escaped / sizeof pg_rt_escaped[0];
+  fputc('\'', stdout);
+  while (lo < hi) {
+    size_t mid = (lo + hi) / 2;
+    if (c > pg_rt_escaped[mid][1]) lo = mid + 1;
+    else hi = mid;
+  }
+  if (c == 0) fputs("\\0", stdout);
+  else if (c == '\t') fputs("\\t", stdout);
+  else if (c == '\r') fputs("\\r", stdout);
+  else if (c == '\n') fputs("\\n", stdout);
+  else if (c == '\'') fputs("\\'", stdout);
+  else if (c == '\\') fputs("\\\\", stdout);
+  else if (lo < sizeof pg_rt_escaped / sizeof pg_rt_escaped[0] && c >= pg_rt_escaped[lo][0]) {
+    printf("\\u{%x}", (unsigned)c);
+  } else if (c < 0x80) {
+    fputc((int)c, stdout);
+  } else if (c < 0x800) {
+    fputc((int)(0xc0 | c >> 6), stdout);
+    fputc((int)(0x80 | (c & 63)), stdout);
+  } else if (c < 0x10000) {
+    fputc((int)(0xe0 | c >> 12), stdout);
+    fputc((int)(0x80 | (c >> 6 & 63)), stdout);
+    fputc((int)(0x80 | (c & 63)), stdout);
+  } else {
+    fputc((int)(0xf0 | c >> 18), stdout);
+    fputc((int)(0x80 | (c >> 12 & 63)), stdout);
+    fputc((int)(0x80 | (c >> 6 & 63)), stdout);
+    fputc((int)(0x80 | (c & 63)), stdout);
+  }
+  fputc('\'', stdout);
+}
+
+/* `x ** y` on floats: the C library's pow, which the interpreter calls too.
+ * A runtime function, so that LLVM cannot fold or rewrite the call into
+ * something that rounds differently. */
+double pg_rt_pow(double x, double y) { return pow(x, y); }
+
+/* `x ** n` with an integer exponent: repeated squaring, operation for
+ * operation the interpreter's powi_f64 / powi_f32. */
+double pg_rt_powi(double x, int32_t n) {
+  uint32_t e = n < 0 ? 0u - (uint32_t)n : (uint32_t)n;
+  double acc = 1;
+  for (;;) {
+    if (e & 1) acc *= x;
+    e >>= 1;
+    if (!e) break;
+    x *= x;
+  }
+  return n < 0 ? 1 / acc : acc;
+}
+float pg_rt_powif(float x, int32_t n) {
+  uint32_t e = n < 0 ? 0u - (uint32_t)n : (uint32_t)n;
+  float acc = 1;
+  for (;;) {
+    if (e & 1) acc *= x;
+    e >>= 1;
+    if (!e) break;
+    x *= x;
+  }
+  return n < 0 ? 1 / acc : acc;
+}
 
 _Noreturn void pg_rt_trap(const char *msg) {
   fflush(stdout);

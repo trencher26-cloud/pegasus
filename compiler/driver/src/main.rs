@@ -88,14 +88,12 @@ fn build(pirb: &[u8], out: &str, backend: Backend) -> ExitCode {
         emit.arg("lower");
     }
     let r = run(emit.arg(&pirb_path).arg(&ll_path)).and_then(|()| {
-        run(std::process::Command::new(&clang).args([
-            "-O2",
-            "-Wno-override-module",
-            "-o",
-            out,
-            &ll_path,
-            &rt,
-        ]))
+        let mut link = std::process::Command::new(&clang);
+        link.args(["-O2", "-Wno-override-module", "-o", out, &ll_path, &rt]);
+        if cfg!(unix) {
+            link.arg("-lm"); // `pow` and `fmod`; part of the CRT on Windows
+        }
+        run(&mut link)
     });
     let _ = std::fs::remove_file(&pirb_path);
     let _ = std::fs::remove_file(&ll_path);

@@ -48,9 +48,9 @@ def main():
             ll, exe = f"{base}.{be}.ll", f"{base}.{be}.exe"
             # The flags of `pegasus build` (compiler/driver/src/main.rs).
             if not (must(f"{name} [{be}]", cmd + [base + ".pirb", ll]) and
-                    must(f"{name} [{be}]", [a.clang, "-O2", "-Wno-override-module", "-o", exe, ll, a.runtime])):
+                    must(f"{name} [{be}]", [a.clang, "-O2", "-Wno-override-module", "-o", exe, ll, a.runtime] + ([] if os.name == "nt" else ["-lm"]))):
                 continue
-            r = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+            r = subprocess.run([exe], capture_output=True, encoding="utf-8", timeout=60)
             got = {"stdout": r.stdout.strip(), "stderr": (r.stderr.splitlines() or [""])[0], "exit": str(r.returncode)}
             if got != want:
                 bad.append(f"{name} [{be}]: expected {want}, got {got}")

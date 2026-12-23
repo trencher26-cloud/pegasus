@@ -62,6 +62,9 @@ struct Inconsistent : std::runtime_error {
 // The call-depth limit (the reference interpreter's `Limits::max_depth`).
 constexpr uint64_t kMaxDepth = 100000;
 
+// `!pg.float` kinds (pir::FloatTy).
+constexpr unsigned kF32 = 2, kF64 = 3;
+
 struct StructDef {
   std::string name;
   std::vector<std::string> fieldNames;
@@ -191,7 +194,11 @@ public:
 
   void type(Type t, int depth = 0) const {
     if (depth > 64) throw Unsupported("type nesting too deep");
-    if (isa<IntType, BoolType>(t)) return;
+    if (isa<IntType, BoolType, CharType>(t)) return;
+    if (auto ft = dyn_cast<FloatType>(t)) {
+      if (ft.getKind() == kF32 || ft.getKind() == kF64) return;
+      throw Unsupported("`f16` and `bf16`");
+    }
     if (auto tt = dyn_cast<TupleType>(t)) {
       for (Type e : tt.getElems()) type(e, depth + 1);
       return;
@@ -203,8 +210,6 @@ public:
     if (auto at = dyn_cast<ArrayType>(t)) return type(at.getElem(), depth + 1);
     if (auto rt = dyn_cast<RefType>(t)) return type(rt.getPointee(), depth + 1);
     if (auto sl = dyn_cast<SlotType>(t)) return type(sl.getElem(), depth);
-    if (isa<FloatType>(t)) throw Unsupported("floating-point types");
-    if (isa<CharType>(t)) throw Unsupported("`char`");
     if (isa<StrType>(t)) throw Unsupported("`str`");
     if (auto et = dyn_cast<EnumType>(t)) {
       for (const VariantDef &v : info_.enumDef(et.getId()).variants)
@@ -233,7 +238,7 @@ public:
 
   // The entry's result is printed in the interpreter's format.
   void printable(Type t) const {
-    if (isa<IntType, BoolType>(t)) return;
+    if (isa<IntType, BoolType, CharType, FloatType>(t)) return;
     if (auto at = dyn_cast<ArrayType>(t)) {
       if (at.getLen() > 4096) throw Unsupported("printing arrays longer than 4096 elements");
       return printable(at.getElem());
@@ -259,8 +264,6 @@ public:
         if (auto c = dyn_cast<ConstOp>(op)) {
           Attribute v = c.getValue();
           if (isa<StringAttr>(v)) throw Unsupported("string constants");
-          if (isa<CharType>(c.getType())) throw Unsupported("`char` constants");
-          if (isa<FloatType>(c.getType())) throw Unsupported("floating-point constants");
         }
         if (isa<CallIndirectOp, ClosureOp>(op)) throw Unsupported("function values and closures");
         if (auto c = dyn_cast<pg::CmpOp>(op)) {
@@ -295,6 +298,12 @@ public:
       return std::nullopt;
     });
     addConversion([ctx](IntType t) -> Type { return IntegerType::get(ctx, t.getBits()); });
+    addConversion([ctx](CharType) -> Type { return IntegerType::get(ctx, 32); });
+    addConversion([ctx](FloatType t) -> std::optional<Type> {
+      if (t.getKind() == kF32) return Float32Type::get(ctx);
+      if (t.getKind() == kF64) return Float64Type::get(ctx);
+      return std::nullopt;
+    });
     addConversion([ctx](BoolType) -> Type { return IntegerType::get(ctx, 1); });
     addConversion([ctx](RefType) -> Type { return LLVM::LLVMPointerType::get(ctx); });
     addConversion([ctx](SlotType) -> Type { return LLVM::LLVMPointerType::get(ctx); });
@@ -461,7 +470,8 @@ public:
 
   // Structural equality of two values of pg type t (an i1).
   Value equal(OpBuilder &b, Location l, Value x, Value y, Type t) const {
-    if (isa<IntType, BoolType>(t)) return b.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::eq, x, y);
+    if (isa<IntType, BoolType, CharType>(t)) return b.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::eq, x, y);
+    if (isa<FloatType>(t)) return b.create<LLVM::FCmpOp>(l, LLVM::FCmpPredicate::oeq, x, y);
     if (auto et = dyn_cast<EnumType>(t)) return call1(b, l, i(1), eqName(et), {x, y});
     std::vector<Type> fs;
     if (auto at = dyn_cast<ArrayType>(t)) fs.assign(at.getLen(), at.getElem());
@@ -538,6 +548,12 @@ public:
     decl("pg_rt_trap_index", voidTy(), {i(64), i(64), i(64)}, true);
     decl("pg_rt_print_int", voidTy(), {i(64), i(64), i(32)}, false);
     decl("pg_rt_print_str", voidTy(), {ptr()}, false);
+    Type f64 = Float64Type::get(ctx_), f32 = Float32Type::get(ctx_);
+    decl("pg_rt_print_float", voidTy(), {f64, i(32)}, false);
+    decl("pg_rt_print_char", voidTy(), {i(32)}, false);
+    decl("pg_rt_pow", f64, {f64, f64}, false);
+    decl("pg_rt_powi", f64, {f64, i(32)}, false);
+    decl("pg_rt_powif", f32, {f32, i(32)}, false);
     decl("pg_rt_run", voidTy(), {ptr()}, false);
     b.create<LLVM::GlobalOp>(l, i(64), /*isConstant=*/false, LLVM::Linkage::External, "pg_rt_depth", Attribute());
     // pg.check*(ok, ...): return when ok, otherwise call the runtime trap.
@@ -816,6 +832,24 @@ struct ConstLowering : Pat<ConstOp> {
       rw.replaceOp(op, lib.cint(rw, l, it.getBits(), v.getValue()));
       return success();
     }
+    if (isa<CharType>(op.getType())) {
+      auto v = dyn_cast<IntegerAttr>(op.getValue());
+      if (!v) return failure();
+      rw.replaceOp(op, lib.cint(rw, l, 32, v.getValue()));
+      return success();
+    }
+    if (auto ft = dyn_cast<FloatType>(op.getType())) {
+      // The attribute holds the bits of an f64; an f32 constant is rounded to
+      // its type (the interpreter's `as f32`).
+      auto v = dyn_cast<IntegerAttr>(op.getValue());
+      Type lt = conv(ft);
+      if (!v || !lt || v.getValue().getBitWidth() != 64) return failure();
+      APFloat f(APFloat::IEEEdouble(), v.getValue());
+      bool lost = false;
+      if (ft.getKind() == kF32) f.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven, &lost);
+      rw.replaceOpWithNewOp<LLVM::ConstantOp>(op, lt, rw.getFloatAttr(lt, f));
+      return success();
+    }
     if (isa<BoolType>(op.getType())) {
       auto v = dyn_cast<BoolAttr>(op.getValue());
       if (!v) return failure();
@@ -828,6 +862,57 @@ struct ConstLowering : Pat<ConstOp> {
 
 struct BinLowering : Pat<BinOp> {
   using Pat::Pat;
+
+  // IEEE 754 arithmetic, never fast-math. `%` and `**` are computed in f64
+  // and rounded, as the interpreter does.
+  LogicalResult floats(BinOp op, OpAdaptor a, FloatType ft, ConversionPatternRewriter &rw) const {
+    Location l = op.getLoc();
+    Value x = a.getLhs(), y = a.getRhs();
+    StringRef k = op.getKind();
+    if (op.getOv() != "trap") return failure();
+    bool f32 = ft.getKind() == kF32;
+    Type f64 = Float64Type::get(rw.getContext()), T = conv(ft);
+    auto wide = [&](Value v) -> Value { return f32 ? rw.create<LLVM::FPExtOp>(l, f64, v).getResult() : v; };
+    auto narrow = [&](Value v) -> Value { return f32 ? rw.create<LLVM::FPTruncOp>(l, T, v).getResult() : v; };
+    Value r;
+    if (k == "add") r = rw.create<LLVM::FAddOp>(l, x, y);
+    else if (k == "sub") r = rw.create<LLVM::FSubOp>(l, x, y);
+    else if (k == "mul") r = rw.create<LLVM::FMulOp>(l, x, y);
+    else if (k == "div") r = rw.create<LLVM::FDivOp>(l, x, y);
+    else if (k == "rem") {
+      Value p = wide(x), q = wide(y);
+      r = narrow(rw.create<LLVM::FRemOp>(l, p, q));
+    } else if (k == "pow" && isa<FloatType>(op.getRhs().getType())) {
+      Value p = wide(x), q = wide(y);
+      r = narrow(lib.call1(rw, l, f64, "pg_rt_pow", {p, q}));
+    } else if (k == "pow") {
+      auto et = dyn_cast<IntType>(op.getRhs().getType());
+      if (!et) return failure();
+      unsigned w = et.getBits();
+      Value e = y;
+      if (w >= 32) {
+        // The exponent must fit an i32.
+        if (w > 32) e = rw.create<LLVM::TruncOp>(l, lib.i(32), y);
+        Value ok;
+        if (et.isSigned()) {
+          Value back = w > 32 ? rw.create<LLVM::SExtOp>(l, lib.i(w), e).getResult() : y;
+          ok = rw.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::eq, back, y);
+        } else {
+          ok = rw.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::ule, y, lib.cint(rw, l, w, 2147483647));
+        }
+        lib.check(rw, l, ok, "float exponent out of range for powi");
+      } else {
+        e = et.isSigned() ? rw.create<LLVM::SExtOp>(l, lib.i(32), y).getResult()
+                          : rw.create<LLVM::ZExtOp>(l, lib.i(32), y).getResult();
+      }
+      r = lib.call1(rw, l, T, f32 ? "pg_rt_powif" : "pg_rt_powi", {x, e});
+    } else {
+      return failure();
+    }
+    rw.replaceOp(op, r);
+    return success();
+  }
+
   LogicalResult matchAndRewrite(BinOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
     Location l = op.getLoc();
     Value x = a.getLhs(), y = a.getRhs();
@@ -840,6 +925,7 @@ struct BinLowering : Pat<BinOp> {
       else return failure();
       return success();
     }
+    if (auto ft = dyn_cast<FloatType>(pt)) return floats(op, a, ft, rw);
     auto it = dyn_cast<IntType>(pt);
     if (!it) return failure();
     unsigned w = it.getBits();
@@ -947,6 +1033,11 @@ struct UnLowering : Pat<UnOp> {
       rw.replaceOpWithNewOp<LLVM::XOrOp>(op, x, lib.ctrue(rw, l));
       return success();
     }
+    if (isa<FloatType>(op.getOperand().getType())) {
+      if (k != "neg") return failure();
+      rw.replaceOpWithNewOp<LLVM::FNegOp>(op, x);
+      return success();
+    }
     unsigned w = isa<BoolType>(op.getOperand().getType()) ? 1 : 0;
     auto it = dyn_cast<IntType>(op.getOperand().getType());
     if (it) w = it.getBits();
@@ -973,8 +1064,15 @@ struct CmpLowering : Pat<pg::CmpOp> {
     Type t = op.getLhs().getType();
     StringRef p = op.getPred();
     Value x = a.getLhs(), y = a.getRhs();
+    if (isa<FloatType>(t)) {
+      // Ordered comparisons: false when an operand is NaN, except `!=`.
+      using P = LLVM::FCmpPredicate;
+      P pr = p == "eq" ? P::oeq : p == "ne" ? P::une : p == "lt" ? P::olt : p == "le" ? P::ole : p == "gt" ? P::ogt : P::oge;
+      rw.replaceOpWithNewOp<LLVM::FCmpOp>(op, pr, x, y);
+      return success();
+    }
     if (p == "eq" || p == "ne") {
-      if (isa<IntType, BoolType>(t)) {
+      if (isa<IntType, BoolType, CharType>(t)) {
         rw.replaceOpWithNewOp<LLVM::ICmpOp>(op, p == "eq" ? LLVM::ICmpPredicate::eq : LLVM::ICmpPredicate::ne, x, y);
         return success();
       }
@@ -984,8 +1082,8 @@ struct CmpLowering : Pat<pg::CmpOp> {
       return success();
     }
     auto it = dyn_cast<IntType>(t);
-    if (!it) return failure();
-    bool sg = it.isSigned();
+    if (!it && !isa<CharType>(t)) return failure();
+    bool sg = it && it.isSigned();
     LLVM::ICmpPredicate pr = p == "lt" ? (sg ? LLVM::ICmpPredicate::slt : LLVM::ICmpPredicate::ult)
                              : p == "le" ? (sg ? LLVM::ICmpPredicate::sle : LLVM::ICmpPredicate::ule)
                              : p == "gt" ? (sg ? LLVM::ICmpPredicate::sgt : LLVM::ICmpPredicate::ugt)
@@ -998,11 +1096,33 @@ struct CmpLowering : Pat<pg::CmpOp> {
 struct CastLowering : Pat<CastOp> {
   using Pat::Pat;
   LogicalResult matchAndRewrite(CastOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
+    Value x = a.getOperand();
+    Type from = op.getOperand().getType();
+    if (isa<FloatType>(op.getType())) {  // exact by the verifier's losslessness rule
+      Type F = conv(op.getType());
+      auto fi = dyn_cast<IntType>(from);
+      if (!F) return failure();
+      if (isa<FloatType>(from)) rw.replaceOpWithNewOp<LLVM::FPExtOp>(op, F, x);
+      else if (fi && fi.isSigned()) rw.replaceOpWithNewOp<LLVM::SIToFPOp>(op, F, x);
+      else if (fi) rw.replaceOpWithNewOp<LLVM::UIToFPOp>(op, F, x);
+      else return failure();
+      return success();
+    }
+    if (isa<CharType>(op.getType())) {
+      auto fi = dyn_cast<IntType>(from);
+      if (!fi || fi.getBits() != 8) return failure();
+      rw.replaceOpWithNewOp<LLVM::ZExtOp>(op, lib.i(32), x);
+      return success();
+    }
     auto to = dyn_cast<IntType>(op.getType());
     if (!to) return failure();
     Type T = lib.i(to.getBits());
-    Value x = a.getOperand();
-    Type from = op.getOperand().getType();
+    if (isa<CharType>(from)) {
+      if (to.getBits() > 32) rw.replaceOpWithNewOp<LLVM::ZExtOp>(op, T, x);
+      else if (to.getBits() == 32) rw.replaceOp(op, x);
+      else return failure();
+      return success();
+    }
     if (isa<BoolType>(from)) {
       rw.replaceOpWithNewOp<LLVM::ZExtOp>(op, T, x);
       return success();
@@ -1349,6 +1469,13 @@ void print(Lib &lib, OpBuilder &b, Location l, Value v, Type t) {
     lib.call(b, l, "pg_rt_print_str", {p});
     return;
   }
+  if (auto ft = dyn_cast<FloatType>(t)) {
+    bool f32 = ft.getKind() == kF32;
+    Value d = f32 ? b.create<LLVM::FPExtOp>(l, Float64Type::get(b.getContext()), v).getResult() : v;
+    lib.call(b, l, "pg_rt_print_float", {d, lib.cint(b, l, 32, f32 ? 1 : 0)});
+    return;
+  }
+  if (isa<CharType>(t)) return lib.call(b, l, "pg_rt_print_char", {v});
   if (auto et = dyn_cast<EnumType>(t)) {
     showEnum(lib, b, l, et);
     lib.call(b, l, Lib::showName(et), {v});

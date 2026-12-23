@@ -730,8 +730,8 @@ fn bin(op: BinOp, ov: Ov, a: Val, b: Val) -> R<Val> {
         }
         (Val::F64(x), Val::F64(y)) => Ok(Val::F64(fbin(op, x, y)?)),
         (Val::F32(x), Val::F32(y)) => Ok(Val::F32(fbin(op, x as f64, y as f64)? as f32)),
-        (Val::F64(x), Val::Int(y, t)) if op == Pow => Ok(Val::F64(x.powi(int_exp(y, t)?))),
-        (Val::F32(x), Val::Int(y, t)) if op == Pow => Ok(Val::F32(x.powi(int_exp(y, t)?))),
+        (Val::F64(x), Val::Int(y, t)) if op == Pow => Ok(Val::F64(powi_f64(x, int_exp(y, t)?))),
+        (Val::F32(x), Val::Int(y, t)) if op == Pow => Ok(Val::F32(powi_f32(x, int_exp(y, t)?))),
         (Val::Bool(x), Val::Bool(y)) => Ok(Val::Bool(match op {
             And => x & y,
             Or => x | y,
@@ -755,6 +755,35 @@ fn int_exp(y: u128, t: IntTy) -> R<i32> {
     let v = if t.signed() { sval(y, t) } else { y as i128 };
     i32::try_from(v).map_err(|_| "float exponent out of range for powi".to_string())
 }
+
+/// `x ** n` for a float base and an integer exponent, defined as repeated
+/// squaring (spec/semantics.md §4). Not `f64::powi`: its algorithm is
+/// unspecified and differs between platforms, and the native runtime
+/// (`pg_rt_powi`) must give the same bits.
+macro_rules! powi {
+    ($name:ident, $f:ty) => {
+        fn $name(x: $f, n: i32) -> $f {
+            let (mut base, mut e, mut acc) = (x, n.unsigned_abs(), 1.0);
+            loop {
+                if e & 1 == 1 {
+                    acc *= base;
+                }
+                e >>= 1;
+                if e == 0 {
+                    break;
+                }
+                base *= base;
+            }
+            if n < 0 {
+                1.0 / acc
+            } else {
+                acc
+            }
+        }
+    };
+}
+powi!(powi_f64, f64);
+powi!(powi_f32, f32);
 
 fn fbin(op: BinOp, x: f64, y: f64) -> R<f64> {
     Ok(match op {
