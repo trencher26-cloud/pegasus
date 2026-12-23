@@ -1,0 +1,29 @@
+// Small enums: a bytecode loop with two-word instructions.
+enum Op {
+    Push(i64),
+    Add,
+    Mul,
+    Xor(i64),
+    Dec,
+    JumpIf(usize),
+}
+impl Copy for Op {}
+
+fn run(code: [Op; 8], n: i64) -> i64 {
+    var acc: i64 = 1
+    var left = n
+    var pc: usize = 0
+    while pc < 8 {
+        match code[pc] {
+            Push(v) => { acc = acc +% v },
+            Add => { acc = acc +% left },
+            Mul => { acc = acc *% 31 },
+            Xor(v) => { acc = acc ^ v },
+            Dec => { left -= 1 },
+            JumpIf(to) => { if left > 0 { pc = to } },
+        }
+        pc += 1
+    }
+    acc
+}
+fn main() -> i64 = run([Op.Push(7), Op.Push(1), Op.Mul, Op.Xor(255), Op.Add, Op.Dec, Op.JumpIf(0), Op.Push(0)], 40000000)

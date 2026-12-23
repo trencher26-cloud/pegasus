@@ -1,0 +1,15 @@
+// Function values chosen at run time.
+fn adder(n: u64) -> fn(u64) -> u64 = (x) => x +% n
+fn mixer(k: u64) -> fn(u64) -> u64 = (x) => x *% 6364136223846793005 ^ k
+fn shift(x: u64) -> u64 = x >> 7u32
+fn pick(k: u64) -> fn(u64) -> u64 = if k % 3 == 0 { adder(k) } else if k % 3 == 1 { mixer(k) } else { shift }
+fn apply(f: fn(u64) -> u64, x: u64) -> u64 = f(x)
+fn main() -> u64 {
+    var acc: u64 = 1
+    var i: u64 = 0
+    while i < 100000000 {
+        acc = apply(pick(acc % 7), acc) +% i
+        i += 1
+    }
+    acc
+}

@@ -64,8 +64,10 @@ The native code reproduces the reference interpreter (spec/pir.md §5):
   text may contain NUL. Literals are constants in the executable, and every
   `str` value is a view of one, so a view cannot dangle. `==` compares
   lengths, then bytes; `<` and the others compare bytes, a prefix first.
-  Both use `memcmp`, which LLVM expands against a literal: a `match` on text
-  compiles to a length test and integer comparisons per arm.
+  Both call the C library's `memcmp` in general. Against a short literal LLVM
+  expands that call, so a `match` on short literals compiles to a length test
+  and integer comparisons per arm. Strings that are built or changed at run
+  time will need ownership and lifetime rules first (DEFERRED STR-1).
 - **Places and references** — slots are stack allocations; a reference is
   the address of a place; `inout` writes reach the caller's storage. The
   verifier's provenance rule guarantees no reference outlives its frame, so
@@ -135,7 +137,8 @@ program, the interpreter and the native executable: stdout, exit status
 and the trap message must be identical. Sources: `tests/native/*.peg`
 (must all build), `tests/run/*.peg` (build or be refused as unsupported),
 random single integer operations over all types and operators, random `f32` /
-`f64` / `char` programs, random texts, generated
+`f64` / `char` programs, random texts, nested
+element reads and writes whose traps depend on their order, generated
 programs (functions, `inout` parameters, borrowed returns, structs, enums, closures, arrays,
 loops, branches, mixed overflow modes) and, with `--mutated`, fuzzing
 corpora.
