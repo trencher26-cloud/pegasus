@@ -1,0 +1,21 @@
+//@ result: (14, true, false, 89, 97, 8192)
+// Programs that took LLVM from seconds to many minutes to compile while large
+// values were LLVM aggregates. tools/native_diff.py limits the build time.
+fn mk(n: usize) -> [u64; 4096] {
+    var a = [0u64; 4096]
+    a[n % 4096] = 7
+    a
+}
+fn cube(z: i32) -> [[[i32; 30]; 17]; 17] = [[[z +% 88; 30]; 17]; 17]
+fn hold(x: own [[[i32; 30]; 17]; 17]) -> fn(bool) -> [[[i32; 30]; 17]; 17] = (c) => if c { x } else { cube(9) }
+fn main() -> (u64, bool, bool, i32, i32, u32) {
+    let x = mk(5)
+    let y = if x[5] == 7 { mk(6) } else { x }
+    let h = hold(cube(1))
+    let flags = [true; 8192]
+    var n: u32 = 0
+    for f in flags {
+        if f { n += 1 }
+    }
+    (y[6] + x[5], x == mk(5), x == y, h(true)[3][4][5], h(false)[16][16][29], n)
+}

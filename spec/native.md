@@ -33,7 +33,7 @@ native backend yet: …") — never translated approximately.
 | Supported | Not yet (refused) |
 |---|---|
 | all integer types (`isize`/`usize` are 64-bit), `f32`, `f64`, `bool`, `char`, `str`, tuples (unit included), structs, enums, arrays, function values `fn(A) -> R`, references `&T` / `&var T` | `f16`, `bf16` (the interpreter does not implement them either), closures that capture function values of their own type (below), raw pointers, regions |
-| constants, all binary and unary integer operations with trap / wrap / sat modes, `**`, shifts, comparisons (structural equality on tuples, structs, enums and arrays up to 1 024 elements), float arithmetic, comparisons and `**`, all lossless casts | `extern` calls |
+| constants, all binary and unary integer operations with trap / wrap / sat modes, `**`, shifts, comparisons (structural equality on tuples, structs, enums and arrays), float arithmetic, comparisons and `**`, all lossless casts | `extern` calls |
 | slots, `load`/`store`/`move`/`drop` with field and (bounds-checked) index paths; `borrow`, reborrow, `load`/`store` through references | |
 | aggregates, `repeat`, `extract`, `extract_index`; `variant`, `tag`, `variant_field`; `closure`, `call_indirect`; direct calls; `br`, `cond_br`, `switch`, `ret`, `trap`, `unreachable` | |
 
@@ -73,10 +73,22 @@ The native code reproduces the reference interpreter (spec/pir.md §5):
   verifier's provenance rule guarantees no reference outlives its frame, so
   the interpreter's dangling-reference trap is unreachable for verified
   PIR.
+- **Large values** — a tuple, struct, enum, array or function value of more
+  than 16 scalars (`backend/src/large.hpp`, one rule for both backends) lives
+  in memory: its operand is the address of storage that is written once, where
+  the value is defined, and only read afterwards. `load`, `store` and `move`
+  copy with `memcpy`; taking a part out of a large value copies nothing.
+  Functions receive large arguments by address (read-only, never aliased by
+  anything written) and write a large result to storage of the caller's. A
+  large block parameter is copied in two steps, edge to mailbox and mailbox to
+  storage, so that a loop may permute its parameters. None of this is visible
+  to the program, and trap order does not change. LLVM handles aggregate
+  *values* one element at a time, at more than linear cost; the threshold was
+  measured (bench/README.md). `PEGASUS_LARGE_LEAVES` overrides it for tests.
 - **Enums** — a value is `{ i32 tag, payload 0, payload 1, … }`, with one
   payload struct per variant (empty for a variant without fields). `variant`
-  zeroes the payloads of the other variants, so no part of a value is ever
-  undefined; `tag` reads the tag; `variant_field` checks the tag and traps
+  zeroes the payloads of the other variants (in a large value they stay
+  undefined and are never read); `tag` reads the tag; `variant_field` checks the tag and traps
   with the interpreter's `payload of the wrong variant (compiler bug)`
   otherwise (the frontend always tests the tag first, so LLVM removes the
   check). Equality compares the tags and the active payload only. The layout

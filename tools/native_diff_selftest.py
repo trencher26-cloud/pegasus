@@ -81,6 +81,12 @@ def on(kind_wanted, file_part, result):
     return lambda kind, args: result if kind == kind_wanted and file_part in args[-1 if kind == "run" else -2] else None
 
 
+def slow_build(kind, args):
+    if kind == "build-direct" and RUN0 in args[-2]:
+        raise subprocess.TimeoutExpired(args, 1)
+    return None
+
+
 RUN0, NATIVE0 = first("run"), first("native")
 results = [
     scenario("everything matches", lambda k, a: None, expect_fail=False),
@@ -98,6 +104,7 @@ results = [
              expect_fail=False),
     scenario("tests/native program outside the native subset",
              lambda k, a: cp(1, err=UNSUPPORTED) if k.startswith("build") and NATIVE0 in a[-2] else None),
+    scenario("a build that takes too long", slow_build, expect_text="more than"),
     scenario("backends disagree on the native subset",
              lambda k, a: cp(1, err=UNSUPPORTED) if k == "build-mlir" and RUN0 in a[-2] else None,
              expect_text="disagree"),
