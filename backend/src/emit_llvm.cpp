@@ -173,12 +173,31 @@ private:
     case Type::Float: throw Unsupported("floating-point types");
     case Type::Char: throw Unsupported("`char`");
     case Type::Str: throw Unsupported("`str`");
-    case Type::Enum: throw Unsupported("enum `" + m_.enums[t->id].name + "`");
+    case Type::Enum: {
+      // { tag, payload of variant 0, payload of variant 1, ... }
+      // (spec/native.md §3): each payload is a struct of the variant's fields.
+      std::string s = "{ i32";
+      for (std::size_t k = 0; k < m_.enums[t->id].variants.size(); ++k) s += ", " + payload_ty(t, k, depth + 1);
+      return s + " }";
+    }
     case Type::Fn: throw Unsupported("function values");
     case Type::Ptr: throw Unsupported("raw pointers");
     case Type::Region: throw Unsupported("regions");
     }
     throw Unsupported("type");
+  }
+
+  std::string payload_ty(const TypeP &t, std::size_t variant, int depth = 0) const {
+    std::string s = "{";
+    auto &fs = m_.enums[t->id].variants.at(variant).second;
+    for (std::size_t i = 0; i < fs.size(); ++i) s += (i ? ", " : " ") + ty(fs[i], depth + 1);
+    return s + (fs.empty() ? "}" : " }");
+  }
+  const std::vector<TypeP> &payload(const TypeP &t, std::size_t variant) const {
+    if (t->kind != Type::Enum) inconsistent("expected an enum");
+    auto &vs = m_.enums[t->id].variants;
+    if (variant >= vs.size()) inconsistent("variant out of range");
+    return vs[variant].second;
   }
 
   // Field types of a tuple or struct.
@@ -555,6 +574,55 @@ private:
     return nm;
   }
 
+  // Run `body` with a fresh function state and return the code it emits
+  // (helpers are generated while a function is being emitted).
+  template <typename F>
+  std::string helper_body(F body) {
+    Fx fx;
+    Fx *saved = x_;
+    x_ = &fx;
+    body();
+    x_ = saved;
+    return fx.allocas + fx.cur;
+  }
+
+  // Equality of two values of an enum type: equal tags and, for the active
+  // variant only, equal payloads.
+  std::string enum_eq_helper(const TypeP &t) {
+    std::string nm = "@pg.eq.enum" + std::to_string(t->id);
+    if (!helper_names_.insert(nm).second) return nm;
+    std::string T = ty(t);
+    std::string body = helper_body([&] {
+      emit("%ta = extractvalue " + T + " %a, 0");
+      emit("%tb = extractvalue " + T + " %b, 0");
+      emit("%same = icmp eq i32 %ta, %tb");
+      std::string acc = "%same";
+      auto &vs = m_.enums[t->id].variants;
+      for (std::size_t k = 0; k < vs.size(); ++k) {
+        if (vs[k].second.empty()) continue;
+        std::string fields_eq = "true";
+        for (std::size_t j = 0; j < vs[k].second.size(); ++j) {
+          std::string at = ", " + std::to_string(k + 1) + ", " + std::to_string(j);
+          auto x = fresh(), y = fresh();
+          emit(x + " = extractvalue " + T + " %a" + at);
+          emit(y + " = extractvalue " + T + " %b" + at);
+          auto e = equal(x, y, vs[k].second[j]);
+          auto n = fresh();
+          emit(n + " = and i1 " + fields_eq + ", " + e);
+          fields_eq = n;
+        }
+        auto active = fresh(), ok = fresh(), n = fresh();
+        emit(active + " = icmp eq i32 %ta, " + std::to_string(k));
+        emit(ok + " = select i1 " + active + ", i1 " + fields_eq + ", i1 true");
+        emit(n + " = and i1 " + acc + ", " + ok);
+        acc = n;
+      }
+      emit("ret i1 " + acc);
+    });
+    helpers_ += "define internal i1 " + nm + "(" + T + " %a, " + T + " %b) {\nentry:\n" + body + "}\n\n";
+    return nm;
+  }
+
   // Structural equality of two values of type t (an i1 operand).
   std::string equal(const std::string &a, const std::string &b, const TypeP &t) {
     switch (t->kind) {
@@ -582,6 +650,11 @@ private:
         acc = n;
       }
       return acc;
+    }
+    case Type::Enum: {
+      auto r = fresh();
+      emit(r + " = call i1 " + enum_eq_helper(t) + "(" + ty(t) + " " + a + ", " + ty(t) + " " + b + ")");
+      return r;
     }
     case Type::Ref: inconsistent("equality on references");
     default: throw Unsupported("equality on this type");
@@ -780,7 +853,36 @@ private:
       return;
     }
     case Op::CallIndirect: case Op::Closure: throw Unsupported("function values and closures");
-    case Op::Variant: case Op::Tag: case Op::VariantField: throw Unsupported("enums");
+    case Op::Variant: {
+      // The payloads of the other variants are zero, never undefined.
+      const TypeP t = rty();
+      auto &fs = payload(t, i.b);
+      if (fs.size() != i.args.size()) inconsistent("variant payload arity");
+      std::string T = ty(t), acc = "zeroinitializer";
+      for (std::size_t k = 0; k < i.args.size(); ++k) {
+        auto n = fresh();
+        emit(n + " = insertvalue " + T + " " + acc + ", " + typed(i.args[k]) + ", " + std::to_string(i.b + 1) + ", " +
+             std::to_string(k));
+        acc = n;
+      }
+      emit(opnd(i.result) + " = insertvalue " + T + " " + acc + ", i32 " + std::to_string(i.b) + ", 0");
+      return;
+    }
+    case Op::Tag:
+      if (vty(i.a)->kind != Type::Enum) inconsistent("tag of a non-enum");
+      emit(opnd(i.result) + " = extractvalue " + typed(i.a) + ", 0");
+      return;
+    case Op::VariantField: {
+      auto &fs = payload(vty(i.a), i.b);
+      if (i.idx >= fs.size()) inconsistent("payload field out of range");
+      auto tag = fresh(), ok = fresh();
+      emit(tag + " = extractvalue " + typed(i.a) + ", 0");
+      emit(ok + " = icmp eq i32 " + tag + ", " + std::to_string(i.b));
+      check(ok, trap_call("payload of the wrong variant (compiler bug)"));
+      emit(opnd(i.result) + " = extractvalue " + typed(i.a) + ", " + std::to_string(i.b + 1) + ", " +
+           std::to_string(i.idx));
+      return;
+    }
     }
   }
 
@@ -934,8 +1036,44 @@ private:
       s(t->kind == Type::Struct ? " }" : t->kind == Type::Tuple ? ")" : "]");
       return;
     }
+    case Type::Enum:
+      emit("call void " + enum_show_helper(t) + "(" + ty(t) + " " + v + ")");
+      return;
     default: throw Unsupported("printing a result of this type");
     }
+  }
+
+  // Prints an enum value: `Name` or `Name(field, ...)` for its variant.
+  std::string enum_show_helper(const TypeP &t) {
+    std::string nm = "@pg.show.enum" + std::to_string(t->id);
+    if (!helper_names_.insert(nm).second) return nm;
+    std::string T = ty(t);
+    std::string body = helper_body([&] {
+      auto s = [&](const std::string &text) { emit("call void @pg_rt_print_str(ptr " + str(text) + ")"); };
+      auto &vs = m_.enums[t->id].variants;
+      emit("%tag = extractvalue " + T + " %v, 0");
+      std::string sw = "switch i32 %tag, label %bad [";
+      for (std::size_t k = 0; k < vs.size(); ++k) sw += " i32 " + std::to_string(k) + ", label %case" + std::to_string(k);
+      emit(sw + " ]");
+      for (std::size_t k = 0; k < vs.size(); ++k) {
+        start("case" + std::to_string(k));
+        auto &fs = vs[k].second;
+        s(vs[k].first + (fs.empty() ? "" : "("));
+        for (std::size_t j = 0; j < fs.size(); ++j) {
+          if (j) s(", ");
+          auto e = fresh();
+          emit(e + " = extractvalue " + T + " %v, " + std::to_string(k + 1) + ", " + std::to_string(j));
+          print(e, fs[j]);
+        }
+        if (!fs.empty()) s(")");
+        emit("ret void");
+      }
+      start("bad");
+      emit(trap_call("reached unreachable code (compiler bug)"));
+      emit("unreachable");
+    });
+    helpers_ += "define internal void " + nm + "(" + T + " %v) {\nentry:\n" + body + "}\n\n";
+    return nm;
   }
 
   // `main` runs the program on a thread with a large stack (pg_rt_run), so

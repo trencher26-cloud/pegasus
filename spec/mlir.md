@@ -157,8 +157,8 @@ and result printing (spec/native.md §3–§4). Steps:
    `pg.check_index` and `pg.check_shift`.
 4. A full dialect conversion `pg` + `func` → `llvm`, one pattern per
    operation and a type converter (integers → `iN`, `bool` → `i1`, tuples
-   and structs → literal LLVM structs, arrays → LLVM arrays, references and
-   slots → `ptr`). Slots become `alloca`s, places GEPs, block arguments stay
+   and structs → literal LLVM structs, enums → `{ i32 tag, payloads… }`
+   (spec/native.md §3), arrays → LLVM arrays, references and slots → `ptr`). Slots become `alloca`s, places GEPs, block arguments stay
    block arguments. Each pattern is a straight-line rewrite: a run-time
    check is a call to an internal `alwaysinline` `pg.check*` helper that
    returns when the condition holds and otherwise calls the runtime's
@@ -178,6 +178,12 @@ and the backends must agree on which programs are outside the subset.
 module without an entry, an unsupported operation in an unreachable block
 (still refused) and an unreachable extern (ignored); `mlir_roundtrip`
 checks that `lower` refuses unverified PIRB.
+
+`tools/mlir_run.py` (ctest `mlir_run`) covers PIR the source language cannot
+express yet: each module of `backend/mlir/tests/run` is exported, certified
+by `pegasus pirb-verify`, compiled by both backends and run, and both
+executables must produce the output and exit status it names (equality of
+enums; reading the payload of an inactive variant).
 
 ## 6. Build
 

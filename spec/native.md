@@ -32,10 +32,10 @@ native backend yet: …") — never translated approximately.
 
 | Supported | Not yet (refused) |
 |---|---|
-| all integer types (`isize`/`usize` are 64-bit), `bool`, tuples (unit included), structs, arrays, references `&T` / `&var T` | floats, `char`, `str`, enums, function values and closures, raw pointers, regions |
-| constants, all binary and unary integer operations with trap / wrap / sat modes, `**`, shifts, comparisons (structural equality on tuples, structs and arrays up to 1 024 elements), lossless integer casts and `bool` → integer | `extern` calls, `call_indirect`, `closure`, `variant`, `tag`, `variant_field` |
+| all integer types (`isize`/`usize` are 64-bit), `bool`, tuples (unit included), structs, enums, arrays, references `&T` / `&var T` | floats, `char`, `str`, function values and closures, raw pointers, regions |
+| constants, all binary and unary integer operations with trap / wrap / sat modes, `**`, shifts, comparisons (structural equality on tuples, structs, enums and arrays up to 1 024 elements), lossless integer casts and `bool` → integer | `extern` calls, `call_indirect`, `closure` |
 | slots, `load`/`store`/`move`/`drop` with field and (bounds-checked) index paths; `borrow`, reborrow, `load`/`store` through references | |
-| aggregates, `repeat`, `extract`, `extract_index`; direct calls; `br`, `cond_br`, `switch`, `ret`, `trap`, `unreachable` | |
+| aggregates, `repeat`, `extract`, `extract_index`; `variant`, `tag`, `variant_field`; direct calls; `br`, `cond_br`, `switch`, `ret`, `trap`, `unreachable` | |
 
 ## 3. Semantics
 
@@ -57,6 +57,15 @@ The native code reproduces the reference interpreter (spec/pir.md §5):
   verifier's provenance rule guarantees no reference outlives its frame, so
   the interpreter's dangling-reference trap is unreachable for verified
   PIR.
+- **Enums** — a value is `{ i32 tag, payload 0, payload 1, … }`, with one
+  payload struct per variant (empty for a variant without fields). `variant`
+  zeroes the payloads of the other variants, so no part of a value is ever
+  undefined; `tag` reads the tag; `variant_field` checks the tag and traps
+  with the interpreter's `payload of the wrong variant (compiler bug)`
+  otherwise (the frontend always tests the tag first, so LLVM removes the
+  check). Equality compares the tags and the active payload only. The layout
+  is internal: it is not an ABI, and overlapping the payloads is a later
+  optimization (DEFERRED NATIVE-7).
 - **Moves and drops** — `move` reads the place; `drop` has no observable
   effect, because no type in the subset has a destructor (the interpreter's
   drop trace is a test aid, not program output). PURM guarantees no use of a
@@ -93,7 +102,7 @@ program, the interpreter and the native executable: stdout, exit status
 and the trap message must be identical. Sources: `tests/native/*.peg`
 (must all build), `tests/run/*.peg` (build or be refused as unsupported),
 random single integer operations over all types and operators, generated
-programs (functions, `inout` parameters, borrowed returns, structs, arrays,
+programs (functions, `inout` parameters, borrowed returns, structs, enums, arrays,
 loops, branches, mixed overflow modes) and, with `--mutated`, fuzzing
 corpora.
 

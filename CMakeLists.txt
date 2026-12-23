@@ -146,6 +146,11 @@ if(PEGASUS_BUILD_BACKEND)
     add_test(NAME mlir_roundtrip
       COMMAND ${Python3_EXECUTABLE} tools/mlir_roundtrip.py ${PEGASUS_EXE} $<TARGET_FILE:pegasus-mlir> $<TARGET_FILE:pegasus-native>
       WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+    # Hand-written PIR compiled by both backends and run.
+    add_test(NAME mlir_run
+      COMMAND ${Python3_EXECUTABLE} tools/mlir_run.py ${PEGASUS_EXE} $<TARGET_FILE:pegasus-mlir>
+        $<TARGET_FILE:pegasus-native> $<TARGET_FILE:pegasus_rt> --clang ${PEGASUS_CLANG}
+      WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     add_test(NAME mlir_unit COMMAND pegasus-mlir-unit)
   endif()
 
