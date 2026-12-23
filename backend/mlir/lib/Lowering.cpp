@@ -68,13 +68,22 @@ struct StructDef {
   std::vector<Type> fieldTypes;
 };
 
+struct VariantDef {
+  std::string name;
+  std::vector<Type> fields;
+};
+struct EnumDef {
+  std::string name;
+  std::vector<VariantDef> variants;
+};
+
 //===----------------------------------------------------------------------===//
 // Module information
 //===----------------------------------------------------------------------===//
 
 struct Info {
   std::vector<StructDef> structs;
-  std::vector<std::string> enumNames;
+  std::vector<EnumDef> enums;
 
   explicit Info(ModuleOp mod) {
     if (auto arr = mod->getAttrOfType<ArrayAttr>("pg.structs"))
@@ -102,13 +111,34 @@ struct Info {
       for (Attribute a : arr) {
         auto d = dyn_cast<DictionaryAttr>(a);
         auto name = d ? d.getAs<StringAttr>("name") : StringAttr();
-        enumNames.push_back(name ? name.str() : std::string("?"));
+        auto names = d ? d.getAs<ArrayAttr>("variant_names") : ArrayAttr();
+        auto tys = d ? d.getAs<ArrayAttr>("variant_types") : ArrayAttr();
+        if (!name || !names || !tys || names.size() != tys.size()) throw Inconsistent("malformed pg.enums");
+        EnumDef e;
+        e.name = name.str();
+        for (auto [n, fs] : llvm::zip(names, tys)) {
+          auto sn = dyn_cast<StringAttr>(n);
+          auto fa = dyn_cast<ArrayAttr>(fs);
+          if (!sn || !fa) throw Inconsistent("malformed pg.enums");
+          VariantDef v{sn.str(), {}};
+          for (Attribute t : fa) {
+            auto ta = dyn_cast<TypeAttr>(t);
+            if (!ta) throw Inconsistent("malformed pg.enums");
+            v.fields.push_back(ta.getValue());
+          }
+          e.variants.push_back(std::move(v));
+        }
+        enums.push_back(std::move(e));
       }
   }
 
   const StructDef &structDef(unsigned id) const {
     if (id >= structs.size()) throw Inconsistent("struct id out of range");
     return structs[id];
+  }
+  const EnumDef &enumDef(unsigned id) const {
+    if (id >= enums.size()) throw Inconsistent("enum id out of range");
+    return enums[id];
   }
   // Field types of a tuple or struct.
   std::vector<Type> fields(Type t) const {
@@ -177,8 +207,9 @@ public:
     if (isa<CharType>(t)) throw Unsupported("`char`");
     if (isa<StrType>(t)) throw Unsupported("`str`");
     if (auto et = dyn_cast<EnumType>(t)) {
-      unsigned id = et.getId();
-      throw Unsupported("enum `" + (id < info_.enumNames.size() ? info_.enumNames[id] : std::string("?")) + "`");
+      for (const VariantDef &v : info_.enumDef(et.getId()).variants)
+        for (Type e : v.fields) type(e, depth + 2);
+      return;
     }
     if (isa<FnType>(t)) throw Unsupported("function values");
     if (isa<PtrType>(t)) throw Unsupported("raw pointers");
@@ -194,6 +225,9 @@ public:
     }
     if (isa<TupleType, StructType>(t))
       for (Type e : info_.fields(t)) equality(e);
+    if (auto et = dyn_cast<EnumType>(t))
+      for (const VariantDef &v : info_.enumDef(et.getId()).variants)
+        for (Type e : v.fields) equality(e);
     if (isa<RefType>(t)) throw Inconsistent("equality on references");
   }
 
@@ -206,6 +240,11 @@ public:
     }
     if (isa<TupleType, StructType>(t)) {
       for (Type e : info_.fields(t)) printable(e);
+      return;
+    }
+    if (auto et = dyn_cast<EnumType>(t)) {
+      for (const VariantDef &v : info_.enumDef(et.getId()).variants)
+        for (Type e : v.fields) printable(e);
       return;
     }
     throw Unsupported("printing a result of this type");
@@ -224,7 +263,6 @@ public:
           if (isa<FloatType>(c.getType())) throw Unsupported("floating-point constants");
         }
         if (isa<CallIndirectOp, ClosureOp>(op)) throw Unsupported("function values and closures");
-        if (isa<VariantOp, TagOp, VariantFieldOp>(op)) throw Unsupported("enums");
         if (auto c = dyn_cast<pg::CmpOp>(op)) {
           StringRef p = c.getPred();
           if ((p == "eq" || p == "ne") && !isa<IntType, BoolType>(c.getLhs().getType()))
@@ -269,6 +307,18 @@ public:
     addConversion([this, ctx, &info](StructType t) -> std::optional<Type> {
       if (t.getId() >= info.structs.size()) return std::nullopt;
       return literal(ctx, info.structs[t.getId()].fieldTypes);
+    });
+    // { tag, payload of variant 0, payload of variant 1, ... }: the direct
+    // emitter's layout (spec/native.md §3).
+    addConversion([this, ctx, &info](EnumType t) -> std::optional<Type> {
+      if (t.getId() >= info.enums.size()) return std::nullopt;
+      SmallVector<Type> out{IntegerType::get(ctx, 32)};
+      for (const VariantDef &v : info.enums[t.getId()].variants) {
+        std::optional<Type> p = literal(ctx, v.fields);
+        if (!p) return std::nullopt;
+        out.push_back(*p);
+      }
+      return LLVM::LLVMStructType::getLiteral(ctx, out);
     });
   }
 
@@ -412,6 +462,7 @@ public:
   // Structural equality of two values of pg type t (an i1).
   Value equal(OpBuilder &b, Location l, Value x, Value y, Type t) const {
     if (isa<IntType, BoolType>(t)) return b.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::eq, x, y);
+    if (auto et = dyn_cast<EnumType>(t)) return call1(b, l, i(1), eqName(et), {x, y});
     std::vector<Type> fs;
     if (auto at = dyn_cast<ArrayType>(t)) fs.assign(at.getLen(), at.getElem());
     else fs = info_.fields(t);
@@ -433,7 +484,46 @@ public:
     return acc;
   }
 
+  static std::string eqName(EnumType t) { return "pg.eq.enum" + std::to_string(t.getId()); }
+  static std::string showName(EnumType t) { return "pg.show.enum" + std::to_string(t.getId()); }
+
   // ---- module-level declarations and helpers (before the conversion)
+
+  // Define the equality helper of every enum inside t.
+  void enumEq(OpBuilder &b, Location l, Type t) {
+    if (auto at = dyn_cast<ArrayType>(t)) return enumEq(b, l, at.getElem());
+    if (isa<TupleType, StructType>(t))
+      for (Type e : info_.fields(t)) enumEq(b, l, e);
+    auto et = dyn_cast<EnumType>(t);
+    if (!et || !helpers_.insert(eqName(et)).second) return;
+    const EnumDef &ed = info_.enumDef(et.getId());
+    for (const VariantDef &v : ed.variants)
+      for (Type e : v.fields) enumEq(b, l, e);
+    // Equal tags and, for the active variant only, equal payloads.
+    Type T = conv(t);
+    auto f = internal(b, l, eqName(et), i(1), {T, T});
+    OpBuilder::InsertionGuard g(b);
+    Block *entry = b.createBlock(&f.getBody(), {}, {T, T}, {l, l});
+    Value x = entry->getArgument(0), y = entry->getArgument(1);
+    Value ta = b.create<LLVM::ExtractValueOp>(l, x, ArrayRef<int64_t>{0});
+    Value tb = b.create<LLVM::ExtractValueOp>(l, y, ArrayRef<int64_t>{0});
+    Value acc = b.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::eq, ta, tb);
+    for (auto [k, v] : llvm::enumerate(ed.variants)) {
+      if (v.fields.empty()) continue;
+      Value same = ctrue(b, l);
+      for (auto [j, e] : llvm::enumerate(v.fields)) {
+        const int64_t at[] = {static_cast<int64_t>(k) + 1, static_cast<int64_t>(j)};
+        Value p = b.create<LLVM::ExtractValueOp>(l, x, at);
+        Value q = b.create<LLVM::ExtractValueOp>(l, y, at);
+        same = b.create<LLVM::AndOp>(l, same, equal(b, l, p, q, e));
+      }
+      Value active = b.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::eq, ta, cint(b, l, 32, k));
+      Value ok = b.create<LLVM::SelectOp>(l, active, same, ctrue(b, l));
+      acc = b.create<LLVM::AndOp>(l, acc, ok);
+    }
+    b.create<LLVM::ReturnOp>(l, acc);
+  }
+  bool defineOnce(const std::string &name) { return helpers_.insert(name).second; }
 
   void declareRuntime(OpBuilder &b, Location l) {
     auto decl = [&](StringRef name, Type ret, ArrayRef<Type> args, bool noreturn) {
@@ -1041,6 +1131,45 @@ struct AggregateLowering : Pat<Op> {
   }
 };
 
+// Enums: { tag, payloads... }; the inactive payloads are zero, never
+// undefined.
+struct VariantLowering : Pat<VariantOp> {
+  using Pat::Pat;
+  LogicalResult matchAndRewrite(VariantOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
+    Location l = op.getLoc();
+    Type lt = conv(op.getType());
+    if (!lt) return failure();
+    int64_t variant = op.getVariant();
+    Value acc = rw.create<LLVM::ZeroOp>(l, lt);
+    for (auto [k, v] : llvm::enumerate(a.getFields()))
+      acc = rw.create<LLVM::InsertValueOp>(l, acc, v, ArrayRef<int64_t>{variant + 1, static_cast<int64_t>(k)});
+    rw.replaceOpWithNewOp<LLVM::InsertValueOp>(op, acc, lib.cint(rw, l, 32, variant), ArrayRef<int64_t>{0});
+    return success();
+  }
+};
+
+struct TagLowering : Pat<TagOp> {
+  using Pat::Pat;
+  LogicalResult matchAndRewrite(TagOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<LLVM::ExtractValueOp>(op, a.getValue(), ArrayRef<int64_t>{0});
+    return success();
+  }
+};
+
+struct VariantFieldLowering : Pat<VariantFieldOp> {
+  using Pat::Pat;
+  LogicalResult matchAndRewrite(VariantFieldOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
+    Location l = op.getLoc();
+    int64_t variant = op.getVariant();
+    Value tag = rw.create<LLVM::ExtractValueOp>(l, a.getValue(), ArrayRef<int64_t>{0});
+    Value ok = rw.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::eq, tag, lib.cint(rw, l, 32, variant));
+    lib.check(rw, l, ok, "payload of the wrong variant (compiler bug)");
+    rw.replaceOpWithNewOp<LLVM::ExtractValueOp>(
+        op, a.getValue(), ArrayRef<int64_t>{variant + 1, static_cast<int64_t>(op.getIndex())});
+    return success();
+  }
+};
+
 struct RepeatLowering : Pat<RepeatOp> {
   using Pat::Pat;
   LogicalResult matchAndRewrite(RepeatOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
@@ -1172,6 +1301,42 @@ struct UnreachableLowering : Pat<UnreachableOp> {
 // 5. The C entry point and result printing (interp::show)
 //===----------------------------------------------------------------------===//
 
+void print(Lib &lib, OpBuilder &b, Location l, Value v, Type t);
+
+// pg.show.enum<id>(v): `Name` or `Name(field, ...)` for the value's variant.
+void showEnum(Lib &lib, OpBuilder &b, Location l, EnumType t) {
+  if (!lib.defineOnce(Lib::showName(t))) return;
+  const EnumDef &ed = lib.info().enumDef(t.getId());
+  Type T = lib.conv(t);
+  auto f = lib.internal(b, l, Lib::showName(t), lib.voidTy(), {T});
+  OpBuilder::InsertionGuard g(b);
+  Block *entry = b.createBlock(&f.getBody(), {}, {T}, {l});
+  Value v = entry->getArgument(0);
+  auto s = [&](StringRef text) { lib.call(b, l, "pg_rt_print_str", {lib.str(b, l, text)}); };
+  SmallVector<APInt> keys;
+  SmallVector<Block *> dests;
+  for (auto [k, var] : llvm::enumerate(ed.variants)) {
+    keys.push_back(APInt(32, k));
+    dests.push_back(b.createBlock(&f.getBody(), f.getBody().end()));
+    s(var.name + (var.fields.empty() ? "" : "("));
+    for (auto [j, e] : llvm::enumerate(var.fields)) {
+      if (j) s(", ");
+      Value p = b.create<LLVM::ExtractValueOp>(
+          l, v, ArrayRef<int64_t>{static_cast<int64_t>(k) + 1, static_cast<int64_t>(j)});
+      print(lib, b, l, p, e);
+    }
+    if (!var.fields.empty()) s(")");
+    b.create<LLVM::ReturnOp>(l, ValueRange{});
+  }
+  Block *bad = b.createBlock(&f.getBody(), f.getBody().end());
+  lib.call(b, l, "pg_rt_trap", {lib.str(b, l, "reached unreachable code (compiler bug)")});
+  b.create<LLVM::UnreachableOp>(l);
+  b.setInsertionPointToEnd(entry);
+  Value tag = b.create<LLVM::ExtractValueOp>(l, v, ArrayRef<int64_t>{0});
+  SmallVector<ValueRange> none(dests.size(), ValueRange{});
+  b.create<LLVM::SwitchOp>(l, tag, bad, ValueRange{}, keys, dests, none);
+}
+
 void print(Lib &lib, OpBuilder &b, Location l, Value v, Type t) {
   auto s = [&](StringRef text) { lib.call(b, l, "pg_rt_print_str", {lib.str(b, l, text)}); };
   if (auto it = dyn_cast<IntType>(t)) {
@@ -1182,6 +1347,11 @@ void print(Lib &lib, OpBuilder &b, Location l, Value v, Type t) {
   if (isa<BoolType>(t)) {
     Value p = b.create<LLVM::SelectOp>(l, v, lib.str(b, l, "true"), lib.str(b, l, "false"));
     lib.call(b, l, "pg_rt_print_str", {p});
+    return;
+  }
+  if (auto et = dyn_cast<EnumType>(t)) {
+    showEnum(lib, b, l, et);
+    lib.call(b, l, Lib::showName(et), {v});
     return;
   }
   std::vector<Type> fs;
@@ -1254,6 +1424,8 @@ LowerResult lowerToLLVM(ModuleOp mod) {
             lib.div128(b, l, it.isSigned() ? (bo.getKind() == "div" ? "sdiv" : "srem")
                                            : (bo.getKind() == "div" ? "udiv" : "urem"));
         }
+        if (auto co = dyn_cast<pg::CmpOp>(op); co && (co.getPred() == "eq" || co.getPred() == "ne"))
+          lib.enumEq(b, l, co.getLhs().getType());
         if (auto ro = dyn_cast<RepeatOp>(op); ro && ro.getCount() > 64) lib.fill(b, l, cast<ArrayType>(ro.getType()));
       }
   }
@@ -1275,7 +1447,7 @@ LowerResult lowerToLLVM(ModuleOp mod) {
   patterns.add<FuncLowering, ConstLowering, BinLowering, UnLowering, CmpLowering, CastLowering, SlotLowering,
                LoadLowering, MoveLowering, StoreLowering, DropLowering, BorrowLowering, BorrowRefLowering,
                LoadRefLowering, StoreRefLowering, AggregateLowering<TupleOp>, AggregateLowering<StructOp>,
-               AggregateLowering<ArrayOp>, RepeatLowering, ExtractLowering, ExtractIndexLowering, CallLowering,
+               AggregateLowering<ArrayOp>, VariantLowering, TagLowering, VariantFieldLowering, RepeatLowering, ExtractLowering, ExtractIndexLowering, CallLowering,
                BrLowering, CondBrLowering, SwitchLowering, RetLowering, TrapLowering, UnreachableLowering>(tc, ctx,
                                                                                                           lib);
   if (failed(applyFullConversion(mod, target, std::move(patterns))))

@@ -182,8 +182,10 @@ class Gen:
             return f"({self.expr(vars_, d + 1)} {sh} {amt}u32)"
         if c < 0.75:
             return f"(if {self.cond(vars_, d + 1)} {{ {self.expr(vars_, d + 1)} }} else {{ {self.expr(vars_, d + 1)} }})"
+        if c < 0.82:  # through an enum: build a variant, match it apart
+            return (f"val(mk({r.randint(0, 6)}u32, {self.expr(vars_, d + 1)}, {self.expr(vars_, d + 1)}))")
         calls = [f for f in self.funcs if f[1] == "pure"]
-        if calls and c < 0.9:
+        if calls and c < 0.94:
             name = r.choice(calls)[0]
             return f"{name}({self.expr(vars_, d + 1)}, {self.expr(vars_, d + 1)})"
         return f"({self.expr(vars_, d + 1)} +% {self.lit()})"
@@ -243,12 +245,32 @@ class Gen:
                     out.append(f"{ind}{r.choice(cands)} = {self.expr(local)}")
         return out
 
+    def enums(self):
+        """An enum with unit, tuple, record, nested and array payloads; `mk`
+        builds a variant, `val` matches it (guard, literal, wildcard)."""
+        T = self.t
+        return [
+            "enum Dir {\n    Up,\n    Down,\n}\n",
+            f"enum V {{\n    Nil,\n    One({T}),\n    Two {{ a: {T}, b: {T} }},\n    Opt({T}?),\n"
+            f"    Pt(P, bool),\n    Arr([{T}; 2], Dir),\n}}\n",
+            f"fn mk(k: u32, x: {T}, y: {T}) -> V = match k {{\n    0 => V.Nil,\n    1 => V.One(x),\n"
+            f"    2 => V.Two {{ a: x, b: y }},\n    3 => V.Opt(if (x == y) {{ None }} else {{ Some(y) }}),\n"
+            f"    4 => V.Pt(P {{ a: y, b: x }}, (x < y)),\n    5 => V.Arr([x, y], Dir.Up),\n"
+            f"    _ => V.Arr([y, x], Dir.Down),\n}}\n",
+            f"fn val(v: own V) -> {T} = match v {{\n    Nil => {self.lit()},\n"
+            f"    One(x) if x > {self.lit()} => x,\n    One(x) => x +% {self.lit()},\n"
+            f"    Two {{ a, b }} => a ^ b,\n    Opt(Some(x)) => x -% {self.lit()},\n    Opt(None) => {self.lit()},\n"
+            f"    Pt(p, big) => if big {{ p.a }} else {{ p.b }},\n    Arr(xs, Up) => xs[0],\n"
+            f"    Arr(xs, _) => xs[1],\n}}\n",
+        ]
+
     def program(self):
         r, T, n = self.r, self.t, self.n
         src = [f"struct P {{\n    a: {T}\n    b: {T}\n}}\n",
                f"fn first(p: P) -> in {T} = p.a\n",
                f"fn pick(p: P, q: P, c: bool) -> in P = if c {{ p }} else {{ q }}\n",
                f"fn elem(xs: [{T}; {n}], i: usize) -> in {T} = xs[i % {n}]\n"]
+        src += self.enums()
         for k in range(r.randint(2, 5)):
             name = f"f{k}"
             if r.random() < 0.35:
@@ -269,8 +291,9 @@ class Gen:
         body += self.block(["acc", "p.a", "p.b"], ["arr"], 0, 1)
         body.append(f"    let q = P {{ a: p.b, b: acc }}")
         body.append(f"    let c = {self.cond(['acc', 'p.a'])}")
-        result = ["acc", "p.a", "p.b", "arr", "first(p)", "first(pick(p, q, c))", f"elem(arr, {r.randint(0, 9)})"]
-        rt = ", ".join([T, T, T, f"[{T}; {n}]", T, T, T])
+        result = ["acc", "p.a", "p.b", "arr", "first(p)", "first(pick(p, q, c))", f"elem(arr, {r.randint(0, 9)})",
+                  f"mk({r.randint(0, 6)}, acc, p.a)", f"[mk({r.randint(0, 6)}, p.b, acc), mk({r.randint(0, 6)}, acc, acc)]"]
+        rt = ", ".join([T, T, T, f"[{T}; {n}]", T, T, T, "V", "[V; 2]"])
         src.append(f"fn main() -> ({rt}) {{\n" + "\n".join(body) + f"\n    ({', '.join(result)})\n}}\n")
         return "\n".join(src)
 

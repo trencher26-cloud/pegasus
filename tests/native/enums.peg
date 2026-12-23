@@ -1,0 +1,90 @@
+//@ result: ([0, 75, 42, 8, 200], Wide(-170141183460469231731687303715884105728, true, 255), Tagged(Blue, Point { x: -1, y: 2 }), Empty, Blue, Some(3), None, Ok(7), Err(9), Some(None), (Red, [Some(1), None, Some(3)]))
+// Enums on both native paths: construction, `match` with payload bindings,
+// guards and wildcards, nested enums, enums inside structs, tuples and
+// arrays, options, equality of the active payload only, passing, returning
+// and overwriting enum values, and the interpreter's result format.
+
+struct Point {
+    x: i32
+    y: i32
+}
+
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+// Plain values: copied, not moved (PURM `Copy`).
+impl Copy for Point {}
+impl Copy for Color {}
+
+enum Shape {
+    Empty,
+    Circle(u32),
+    Rect { w: u32, h: u32 },
+    Tagged(Color, Point),
+    Wide(i128, bool, u8),
+}
+
+fn area(s: own Shape) -> u32 = match s {
+    Empty => 0,
+    Circle(r) if r > 100 => 1,
+    Circle(r) => 3 * r * r,
+    Rect { w, h } => w * h,
+    Tagged(Red, p) => 7,
+    Tagged(_, _) => 8,
+    Wide(_, flag, b) => if flag { 200 } else { 300 },
+}
+
+fn next(c: Color) -> Color = match c {
+    Red => Color.Green,
+    Green => Color.Blue,
+    Blue => Color.Red,
+}
+
+fn first_big(xs: [i32; 4]) -> usize? {
+    var i: usize = 0
+    while i < 4 {
+        if xs[i] > 10 {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+fn plus_one(o: usize?) -> usize? {
+    let v = o?
+    Some(v + 1)
+}
+
+fn half(x: i32) -> Result<i32, u8> = if x % 2 != 0 { Err(9) } else { Ok(x / 2) }
+
+fn quarter(x: i32) -> Result<i32, u8> {
+    let h = half(x)?
+    half(h)
+}
+
+fn pick(k: u32) -> Shape = match k {
+    0 => Shape.Empty,
+    1 => Shape.Circle(5),
+    2 => Shape.Rect { w: 6, h: 7 },
+    3 => Shape.Tagged(Color.Blue, Point { x: -1, y: 2 }),
+    _ => Shape.Wide(-170141183460469231731687303715884105728, true, 255),
+}
+
+fn main() -> ([u32; 5], Shape, Shape, Shape, Color, usize?, usize?, Result<i32, u8>, Result<i32, u8>, usize??, (Color, [u8?; 3])) {
+    var total = [0u32; 5]
+    var k: u32 = 0
+    var i: usize = 0
+    while i < 5 {
+        total[i] = area(pick(k))
+        k += 1
+        i += 1
+    }
+    var c = Color.Red
+    c = next(next(c))
+    (total, pick(4), pick(3), pick(0), c, plus_one(first_big([1, 2, 30, 4])), plus_one(first_big([1, 2, 3, 4])),
+     quarter(28), quarter(6), Some(None), (next(c), [Some(1), None, Some(3)]))
+}
