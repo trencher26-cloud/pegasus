@@ -1,0 +1,13 @@
+// 128-bit division and remainder (DEFERRED MLIR-3).
+fn main() -> u128 {
+    var x: u128 = 340282366920938463463374607431768211297
+    var acc: u128 = 0
+    var i: u128 = 0
+    while i < 3000000 {
+        let d = (i +% 3) * 1000000007
+        acc = acc ^ (x / d) ^ (x % (d * 18446744073709551557))
+        x = x -% 987654321987654321
+        i += 1
+    }
+    acc
+}

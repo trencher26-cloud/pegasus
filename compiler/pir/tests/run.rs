@@ -109,3 +109,29 @@ fn semantic_accept_corpus_runs() {
         }
     }
 }
+
+/// Reading an element loads the element, not the array around it: whole-array
+/// loads made such programs hundreds of times slower and took LLVM minutes to
+/// compile (CHANGELOG-PIR0.6e). `for` over an array copies it once.
+#[test]
+fn element_reads_do_not_load_the_array() {
+    let dir = std::env::temp_dir().join(format!("pegasus-reads-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("reads.peg"),
+        "struct S {\n    rows: [[i32; 64]; 64]\n}\n\
+         fn read(s: S, xs: [i32; 64], i: usize, j: usize) -> i32 = s.rows[i][j - 1] + xs[i]\n\
+         fn main() -> i32 {\n    var m = [[1; 64]; 64]\n    var i: usize = 0\n    var t = 0\n    \
+         while i < 64 {\n        t += m[i][i]\n        i += 1\n    }\n    \
+         for x in m[3] {\n        t += x\n    }\n    t + read(S { rows: m }, m[0], 1, 2)\n}\n",
+    )
+    .unwrap();
+    let loader = FsLoader { root: dir.clone() };
+    let (a, text) = pegasus_sema::check_package_with(&loader, "reads.peg", |s| {
+        pegasus_pir::compile(s).unwrap().module.to_string()
+    });
+    assert!(!a.has_errors(), "{}", a.render().join("\n"));
+    let _ = std::fs::remove_dir_all(&dir);
+    // `index %v[%i]` picks an element out of a loaded array.
+    assert!(!text.contains("= index %"), "{text}");
+}

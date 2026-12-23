@@ -92,6 +92,12 @@ two's-complement; `sat` mode clamps.
 - **Contracts:** `requires` is checked on entry and `ensures` before every
   return (with `result` bound): Phase 0 keeps unproven contracts as runtime
   checks [R]; the prover (Phase 7) may later remove proven ones.
+- **Reading a place** (`a[i].x[j]`, `p.f`) loads only the part named, by a
+  `load` with the whole path, never an enclosing array. Traps keep their
+  source order: an index is checked before a later index that may trap is
+  evaluated (the place so far is borrowed first). When an index expression
+  may write, the enclosing value is read before it, as a copy. `for x in xs`
+  runs over a copy of `xs` made once.
 - **Closures** are lifted to functions whose leading parameters are the
   captured values (captured by value in v0.1).
 - **Constants** become parameterless functions called at each use.

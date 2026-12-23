@@ -989,6 +989,79 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
         }
     }
 
+    /// Every index in the place `e` only reads: evaluating it before or after
+    /// the place is read makes no difference.
+    fn pure_indexes(e: &hir::Expr) -> bool {
+        match &e.kind {
+            HE::Field { recv, .. } | HE::TupleField { recv, .. } => Self::pure_indexes(recv),
+            HE::Index { recv, index } => Self::pure_indexes(recv) && Self::pure(index),
+            _ => true,
+        }
+    }
+
+    /// `e` only computes: it may trap, but writes nothing.
+    fn pure(e: &hir::Expr) -> bool {
+        match &e.kind {
+            HE::Lit(_) | HE::Local(_) | HE::Const(_) => true,
+            HE::Unary { expr, .. } | HE::Cast(expr) => Self::pure(expr),
+            HE::Binary { lhs, rhs, .. } => Self::pure(lhs) && Self::pure(rhs),
+            HE::Field { recv, .. } | HE::TupleField { recv, .. } => Self::pure(recv),
+            HE::Index { recv, index } => Self::pure(recv) && Self::pure(index),
+            _ => false,
+        }
+    }
+
+    /// `e` is pure and cannot trap.
+    fn total(e: &hir::Expr) -> bool {
+        match &e.kind {
+            HE::Lit(_) | HE::Local(_) => true,
+            HE::Cast(expr) => Self::total(expr),
+            HE::Field { recv, .. } | HE::TupleField { recv, .. } => Self::total(recv),
+            _ => false,
+        }
+    }
+
+    /// The storage location of a place that is read (`is_place` and
+    /// `pure_indexes` hold), so that only the part named is loaded, never a
+    /// whole array. Traps keep their source order: `a[i][j]` checks `i`
+    /// before it evaluates `j`, so when `j` may trap the place so far is
+    /// borrowed first, which checks its indexes.
+    fn read_place(&mut self, e: &hir::Expr) -> Option<(Base, Vec<Proj>)> {
+        match &e.kind {
+            HE::Field { recv, index } | HE::TupleField { recv, index } => {
+                let (base, mut path) = self.read_place(recv)?;
+                path.push(Proj::Field(*index as u32));
+                Some((base, path))
+            }
+            HE::Index { recv, index } => {
+                let (mut base, mut path) = self.read_place(recv)?;
+                if path.iter().any(|p| matches!(p, Proj::Index(_))) && !Self::total(index) {
+                    let rty = Type::Ref {
+                        mutable: false,
+                        ty: Box::new(self.sty(&recv.ty)),
+                    };
+                    let path = std::mem::take(&mut path);
+                    let mutable = false;
+                    base = Base::Ref(match base {
+                        Base::Slot(slot) => self.val(
+                            InstKind::Borrow {
+                                slot,
+                                path,
+                                mutable,
+                            },
+                            rty,
+                        ),
+                        Base::Ref(r) => self.val(InstKind::BorrowRef { r, path, mutable }, rty),
+                    });
+                }
+                let i = self.expr(index)?;
+                path.push(Proj::Index(i));
+                Some((base, path))
+            }
+            _ => self.place(e, false),
+        }
+    }
+
     /// A reference to the argument for an `in` (`mutable` false) or `inout`
     /// parameter: places are borrowed where they are; borrowed call results
     /// are passed on; other values are spilled to a temporary slot.
@@ -1469,6 +1542,15 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
                 }
                 Some(self.val(InstKind::Struct { id, fields: vs }, ty))
             }
+            HE::Field { .. } | HE::TupleField { .. } | HE::Index { .. }
+                if Self::is_place(e) && Self::pure_indexes(e) =>
+            {
+                let (base, path) = self.read_place(e)?;
+                Some(match base {
+                    Base::Slot(slot) => self.val(InstKind::Load { slot, path }, ty),
+                    Base::Ref(r) => self.val(InstKind::LoadRef { r, path }, ty),
+                })
+            }
             HE::Field { recv, index } | HE::TupleField { recv, index } => {
                 let r = self.expr(recv)?;
                 Some(self.val(
@@ -1784,6 +1866,18 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
                     return Some(self.unit());
                 };
                 let a = self.expr(array)?;
+                // The loop runs over this copy: the body may change the array.
+                self.slots.push(at.clone());
+                self.slot_names.push(String::new());
+                let copy = (self.slots.len() - 1) as SlotId;
+                self.emit(
+                    InstKind::Store {
+                        slot: copy,
+                        path: vec![],
+                        v: a,
+                    },
+                    None,
+                );
                 let us = Type::Int(IntTy::Usize);
                 self.slots.push(us.clone());
                 self.slot_names.push(String::new());
@@ -1825,7 +1919,13 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
                     f: (exit, vec![]),
                 });
                 self.switch_to(bodyb);
-                let x = self.val(InstKind::ExtractIndex { v: a, i }, *elem);
+                let x = self.val(
+                    InstKind::Load {
+                        slot: copy,
+                        path: vec![Proj::Index(i)],
+                    },
+                    *elem,
+                );
                 let (fail, _) = self.new_block(&[]);
                 // One scope per iteration owns the loop variable's bindings.
                 let depth = self.defers.len();

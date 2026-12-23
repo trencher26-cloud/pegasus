@@ -1,0 +1,36 @@
+// Floats in nested arrays, passed by reference.
+fn mul(a: [[f64; 48]; 48], b: [[f64; 48]; 48], out: inout [[f64; 48]; 48]) {
+    var i: usize = 0
+    while i < 48 {
+        var j: usize = 0
+        while j < 48 {
+            var s = 0.0
+            var k: usize = 0
+            while k < 48 {
+                s = s + a[i][k] * b[k][j]
+                k += 1
+            }
+            out[i][j] = s * 0.0138
+            j += 1
+        }
+        i += 1
+    }
+}
+fn main() -> f64 {
+    var a = [[0.5; 48]; 48]
+    var b = [[1.5; 48]; 48]
+    var c = [[0.0; 48]; 48]
+    var i: usize = 0
+    while i < 48 {
+        a[i][i] = 2.0
+        b[i][47 - i] = 0.25
+        i += 1
+    }
+    var r: u32 = 0
+    while r < 1500 {
+        mul(a, b, &c)
+        mul(c, b, &a)
+        r += 1
+    }
+    a[3][5] + c[7][11]
+}

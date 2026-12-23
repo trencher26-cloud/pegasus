@@ -1,0 +1,23 @@
+// Array indexing with bounds checks.
+fn count(rounds: u32) -> u32 {
+    var total: u32 = 0
+    var r: u32 = 0
+    while r < rounds {
+        var composite = [false; 8192]
+        var i: usize = 2
+        while i < 8192 {
+            if !composite[i] {
+                total += 1
+                var j = i * i
+                while j < 8192 {
+                    composite[j] = true
+                    j += i
+                }
+            }
+            i += 1
+        }
+        r += 1
+    }
+    total
+}
+fn main() -> u32 = count(10000)

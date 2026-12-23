@@ -19,7 +19,7 @@ on which programs are outside the native subset. Sources of programs:
            whatever the frontend accepts and the backend supports must match
 
 Usage: tools/native_diff.py <pegasus> <pegasus-native> <runtime> [--mlir PEGASUS_MLIR]
-       [--intops N] [--floats N] [--strs N] [--random N] [--seed S] [--mutated FILE] [--clang CLANG] [--keep DIR]
+       [--intops N] [--floats N] [--strs N] [--places N] [--random N] [--seed S] [--mutated FILE] [--clang CLANG] [--keep DIR]
 """
 import argparse, glob, os, random, subprocess, sys, tempfile
 from decimal import Decimal
@@ -32,7 +32,7 @@ NO_MAIN = "has no `fn main()`"
 #   run:     must match, except the programs of RUN_UNSUPPORTED, which may be
 #            outside the native subset (both backends refusing them).
 #   intops:  generated within the subset, must match.
-#   floats, strs: generated within the subset, must match.
+#   floats, strs, places: generated within the subset, must match.
 #   random:  generated within the subset; the interpreter's step limit may
 #            stop one (not language semantics, spec/native.md §5).
 #   mutated: programs `pegasus check` accepted may also be outside the
@@ -47,6 +47,7 @@ ALLOWED = {
     "random": {"match", "step-limit"},
     "floats": {"match"},
     "strs": {"match"},
+    "places": {"match"},
     "mutated": {"match", "unsupported", "step-limit", "no-main"},
 }
 
@@ -257,6 +258,60 @@ def str_program(r):
             f"mk({r.randint(0, 2)}, {a[5]}), ({a[1]}, 1) == ({a[2]}, 1), ({a[4]}, 1) != ({a[4]}, 1), k({r.choice(['true', 'false'])}))\n}}\n")
 
 
+def place_program(r):
+    """Element reads and writes through nested arrays and structs, by local,
+    `in` and `inout` parameter, with indexes that may be out of bounds,
+    overflow, or come from other arrays: the order of traps matters."""
+
+    def idx(d=0):
+        c = r.random()
+        if d > 2 or c < 0.35:
+            return r.choice(["i", "j", "k", "0", "1", "2"])
+        if c < 0.5:
+            return f"{r.choice(['i', 'j', 'k'])} {r.choice(['+', '-', '+%'])} {r.choice(['1', 'i', 'k'])}"
+        if c < 0.65:
+            return f"at[{idx(d + 1)}]"
+        if c < 0.75:
+            return f"s.at[{idx(d + 1)}]"
+        if c < 0.85:
+            return f"({idx(d + 1)}) % 3"
+        if c < 0.93:
+            return "{ m[1][1] = 77\n        1usize }"
+        return f"if i < j {{ {idx(d + 1)} }} else {{ {idx(d + 1)} }}"
+
+    def read():
+        return r.choice([lambda: f"m[{idx()}][{idx()}]", lambda: f"s.rows[{idx()}].v[{idx()}]", lambda: f"p.0[{idx()}][{idx()}]",
+                         lambda: f"s.rows[{idx()}].tag", lambda: f"g[{idx()}][{idx()}]", lambda: f"q.rows[{idx()}].v[{idx()}]"])()
+
+    def block(ind):
+        out = []
+        for _ in range(r.randint(2, 5)):
+            c = r.random()
+            if c < 0.5:
+                out.append(f"{ind}acc = acc *% 31 +% {read()}")
+            elif c < 0.7:
+                out.append(f"{ind}m[{r.choice(['i', '1', 'j'])}][{r.choice(['j', '0', 'k'])}] = {read()}")
+            elif c < 0.8:
+                out.append(f"{ind}for x in m[{r.choice(['i', '0', '2'])}] {{\n{ind}    m[0][1] = acc\n{ind}    acc = acc *% 7 +% x\n{ind}}}")
+            elif c < 0.9:
+                out.append(f"{ind}g[{r.choice(['i', '2'])}][{r.choice(['j', '1'])}] = {read()}")
+            else:
+                out.append(f"{ind}s.rows[{r.choice(['1', 'k'])}].v = m[{r.choice(['i', '1'])}]")
+        return "\n".join(out)
+
+    v = lambda: str(r.randint(-99, 99)).replace("-", "0 - ") if r.random() < 0.3 else str(r.randint(0, 99))
+    row = lambda: f"[{v()}, {v()}, {v()}]"
+    grid = lambda: f"[{row()}, {row()}, {row()}]"
+    sval = lambda: f"S {{ rows: [{', '.join(f'R {{ tag: {v()}, v: {row()} }}' for _ in range(3))}], at: [{r.randint(0, 2)}, {r.randint(0, 2)}, {r.randint(0, 3)}] }}"
+    arg = lambda: r.choice(["0", "1", "1", "2", "2", "3"] if r.random() < 0.5 else ["1", "2"])
+    return (f"struct R {{\n    tag: i32\n    v: [i32; 3]\n}}\nstruct S {{\n    rows: [R; 3]\n    at: [usize; 3]\n}}\n"
+            f"fn f(g: inout [[i32; 3]; 3], q: S, at: [usize; 3], i: usize, j: usize, k: usize) -> i32 {{\n"
+            f"    var acc: i32 = 1\n    var m = {grid()}\n    var s = {sval()}\n    let p = ({grid()}, true)\n{block('    ')}\n"
+            f"    acc +% m[1][1]\n}}\n"
+            f"fn main() -> (i32, [[i32; 3]; 3], i32) {{\n    var g = {grid()}\n    let q = {sval()}\n"
+            f"    let a = f(&g, q, [1, 0, 2], {arg()}, {arg()}, {arg()})\n    let b = f(&g, q, [2, 2, 1], 1, 2, 0)\n    (a, g, b)\n}}\n")
+
+
 class Gen:
     """Random well-typed programs in the native subset (one integer type T
     per program, `usize` loop counters)."""
@@ -426,6 +481,7 @@ def main():
     ap.add_argument("--random", type=int, default=0)
     ap.add_argument("--floats", type=int, default=0)
     ap.add_argument("--strs", type=int, default=0)
+    ap.add_argument("--places", type=int, default=0)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--clang", default="clang")
     ap.add_argument("--keep")
@@ -468,6 +524,12 @@ def main():
         open(p, "w", encoding="utf-8").write(src)
         st, d = run.compare(p)
         tally("strs", st, d, f"str{k}", src)
+    for k in range(a.places):
+        src = place_program(r)
+        p = os.path.join(work, f"plc{k}.peg")
+        open(p, "w", encoding="utf-8").write(src)
+        st, d = run.compare(p)
+        tally("places", st, d, f"plc{k}", src)
     for k in range(a.random):
         src = Gen(r).program()
         p = os.path.join(work, f"rand{k}.peg")

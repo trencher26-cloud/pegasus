@@ -1,0 +1,40 @@
+// Large enums: eight variants of eight words, moved around in an array. The
+// C twin overlaps the payloads (DEFERRED NATIVE-7).
+enum Cell {
+    A([i64; 8]),
+    B([i64; 8]),
+    C([i64; 8]),
+    D([i64; 8]),
+    E([i64; 8]),
+    F([i64; 8]),
+    G([i64; 8]),
+    H([i64; 8]),
+}
+impl Copy for Cell {}
+
+fn next(c: Cell, k: i64) -> Cell = match c {
+    A(x) => Cell.B([x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[0] +% k]),
+    B(x) => Cell.C([x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[0] ^ k]),
+    C(x) => Cell.D([x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[0] +% k]),
+    D(x) => Cell.E([x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[0] ^ k]),
+    E(x) => Cell.F([x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[0] +% k]),
+    F(x) => Cell.G([x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[0] ^ k]),
+    G(x) => Cell.H([x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[0] +% k]),
+    H(x) => Cell.A([x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[0] *% 31]),
+}
+fn first(c: Cell) -> i64 = match c {
+    A(x) => x[0], B(x) => x[1], C(x) => x[2], D(x) => x[3], E(x) => x[4], F(x) => x[5], G(x) => x[6], H(x) => x[7],
+}
+fn main() -> i64 {
+    var cells = [Cell.A([1, 2, 3, 4, 5, 6, 7, 8]); 64]
+    var i: usize = 0
+    var acc: i64 = 0
+    while i < 10000000 {
+        let from = i % 64
+        let to = (i * 7 + 1) % 64
+        cells[to] = next(cells[from], acc % 1000)
+        acc = acc +% first(cells[to])
+        i += 1
+    }
+    acc
+}
