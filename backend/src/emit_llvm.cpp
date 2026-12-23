@@ -93,6 +93,7 @@ public:
   std::string run() {
     if (!m_.has_entry) throw Unsupported("the module has no entry function");
     reach(m_.entry);
+    collect_functions();
     std::string funcs;
     for (u32 f : order_) funcs += func(f);
     std::string wrapper = main_wrapper();
@@ -141,6 +142,78 @@ private:
     }
   }
 
+  // ---- sums: enums and function values
+  //
+  // A function value is defunctionalized (spec/native.md §3): the program is
+  // closed, so a value of type `fn(A) -> R` can only come from one of the
+  // `closure` instructions of that type, and it is a sum with one variant per
+  // closed-over function, holding the captured values. No heap is involved.
+
+  struct Variant {
+    std::string name;
+    std::vector<TypeP> fields;  // enum payload, or captured values
+    u32 func = 0;               // function values: the function called
+  };
+  struct Sum {
+    std::string id;  // for helper names: `enum3`, `fn0`
+    std::vector<Variant> variants;
+  };
+  std::map<u32, Sum> enum_sums_;
+  std::map<std::string, Sum> fn_sums_;  // by type_key
+
+  // Structural identity of a type.
+  static std::string type_key(const TypeP &t) {
+    std::string s = std::to_string(static_cast<int>(t->kind));
+    switch (t->kind) {
+    case Type::Int: return s + "." + std::to_string(static_cast<int>(t->ity));
+    case Type::Float: return s + "." + std::to_string(static_cast<int>(t->fty));
+    case Type::Struct: case Type::Enum: return s + "." + std::to_string(t->id);
+    case Type::Array: return s + "[" + std::to_string(t->len) + "]" + type_key(t->inner);
+    case Type::Ptr: case Type::Ref: return s + (t->mut_ ? "m" : "c") + type_key(t->inner);
+    case Type::Tuple: case Type::Fn: {
+      s += "(";
+      for (auto &e : t->elems) s += type_key(e) + ",";
+      return s + ")" + (t->kind == Type::Fn ? type_key(t->inner) : "");
+    }
+    default: return s;
+    }
+  }
+
+  // The `closure` instructions of every reachable function, by type.
+  void collect_functions() {
+    for (u32 f : order_)
+      for (auto &b : m_.funcs[f].blocks)
+        for (auto &i : b.insts) {
+          if (i.op != Op::Closure) continue;
+          if (!i.has_result) inconsistent("instruction without a result");
+          const TypeP &t = m_.funcs[f].values.at(i.result);
+          const Func &g = m_.funcs[i.a];
+          if (t->kind != Type::Fn || g.params.size() != i.args.size() + t->elems.size()) inconsistent("closure type");
+          Sum &sum = fn_sum(t);
+          bool known = false;
+          for (auto &v : sum.variants) known |= v.func == i.a;
+          if (known) continue;
+          sum.variants.push_back(
+              {g.name, std::vector<TypeP>(g.params.begin(), g.params.begin() + std::ptrdiff_t(i.args.size())), i.a});
+        }
+  }
+  Sum &fn_sum(const TypeP &t) {
+    auto [it, fresh_one] = fn_sums_.try_emplace(type_key(t));
+    if (fresh_one) it->second.id = "fn" + std::to_string(fn_sums_.size() - 1);
+    return it->second;
+  }
+  const Sum &sum_of(const TypeP &t) {
+    if (t->kind == Type::Fn) return fn_sum(t);
+    if (t->kind != Type::Enum) inconsistent("expected an enum");
+    auto [it, fresh_one] = enum_sums_.try_emplace(t->id);
+    if (fresh_one) {
+      it->second.id = "enum" + std::to_string(t->id);
+      for (auto &v : m_.enums[t->id].variants) it->second.variants.push_back({v.first, v.second, 0});
+    }
+    return it->second;
+  }
+  std::set<std::string> open_;  // function types whose layout is being computed
+
   // The emitter relies on the verifier's typing; a file that claims to be
   // verified but is not (corruption the checksum missed, or a forged
   // file) must fail closed rather than crash.
@@ -157,7 +230,7 @@ private:
     return "@\"pg." + std::to_string(f) + "." + escape_bytes(m_.funcs[f].name) + "\"";
   }
 
-  std::string ty(const TypeP &t, int depth = 0) const {
+  std::string ty(const TypeP &t, int depth = 0) {
     if (depth > 64) throw Unsupported("type nesting too deep");
     switch (t->kind) {
     case Type::Int: return "i" + std::to_string(bits(t->ity));
@@ -182,31 +255,37 @@ private:
       throw Unsupported("`f16` and `bf16`");
     case Type::Char: return "i32";  // a Unicode scalar value
     case Type::Str: throw Unsupported("`str`");
-    case Type::Enum: {
+    case Type::Enum: case Type::Fn: {
+      std::string key;
+      if (t->kind == Type::Fn) {
+        key = type_key(t);
+        // Such a value would contain itself.
+        if (!open_.insert(key).second)
+          throw Unsupported("closures that capture function values of their own type");
+      }
       // { tag, payload of variant 0, payload of variant 1, ... }
       // (spec/native.md §3): each payload is a struct of the variant's fields.
       std::string s = "{ i32";
-      for (std::size_t k = 0; k < m_.enums[t->id].variants.size(); ++k) s += ", " + payload_ty(t, k, depth + 1);
+      for (std::size_t k = 0; k < sum_of(t).variants.size(); ++k) s += ", " + payload_ty(t, k, depth + 1);
+      if (!key.empty()) open_.erase(key);
       return s + " }";
     }
-    case Type::Fn: throw Unsupported("function values");
     case Type::Ptr: throw Unsupported("raw pointers");
     case Type::Region: throw Unsupported("regions");
     }
     throw Unsupported("type");
   }
 
-  std::string payload_ty(const TypeP &t, std::size_t variant, int depth = 0) const {
+  std::string payload_ty(const TypeP &t, std::size_t variant, int depth = 0) {
     std::string s = "{";
-    auto &fs = m_.enums[t->id].variants.at(variant).second;
+    auto &fs = payload(t, variant);
     for (std::size_t i = 0; i < fs.size(); ++i) s += (i ? ", " : " ") + ty(fs[i], depth + 1);
     return s + (fs.empty() ? "}" : " }");
   }
-  const std::vector<TypeP> &payload(const TypeP &t, std::size_t variant) const {
-    if (t->kind != Type::Enum) inconsistent("expected an enum");
-    auto &vs = m_.enums[t->id].variants;
+  const std::vector<TypeP> &payload(const TypeP &t, std::size_t variant) {
+    auto &vs = sum_of(t).variants;
     if (variant >= vs.size()) inconsistent("variant out of range");
-    return vs[variant].second;
+    return vs[variant].fields;
   }
 
   // Field types of a tuple or struct.
@@ -243,7 +322,7 @@ private:
   void start(const std::string &l) { x_->cur += l + ":\n"; }
   const TypeP &vty(u32 v) const { return x_->f->values.at(v); }
   const std::string &opnd(u32 v) const { return x_->op.at(v); }
-  std::string typed(u32 v) const { return ty(vty(v)) + " " + opnd(v); }
+  std::string typed(u32 v) { return ty(vty(v)) + " " + opnd(v); }
 
   // Branch to a trap unless `ok` holds; the trap block runs `trap_call`.
   void check(const std::string &ok, const std::string &trap_call) {
@@ -663,6 +742,45 @@ private:
     return nm;
   }
 
+  // pg.call.fn<k>(value, args...): call the function a function value holds.
+  // The callee counts the call's depth, so this frame does not.
+  std::string call_helper(const TypeP &t) {
+    const Sum &sum = sum_of(t);
+    std::string nm = "@pg.call." + sum.id;
+    if (!helper_names_.insert(nm).second) return nm;
+    std::string T = ty(t), R = ty(t->inner), params = T + " %f", args;
+    for (std::size_t k = 0; k < t->elems.size(); ++k) {
+      params += ", " + ty(t->elems[k]) + " %x" + std::to_string(k);
+      args += ", " + ty(t->elems[k]) + " %x" + std::to_string(k);
+    }
+    std::string body = helper_body([&] {
+      emit("%tag = extractvalue " + T + " %f, 0");
+      std::string sw = "switch i32 %tag, label %bad [";
+      for (std::size_t k = 0; k < sum.variants.size(); ++k)
+        sw += " i32 " + std::to_string(k) + ", label %case" + std::to_string(k);
+      emit(sw + " ]");
+      for (std::size_t k = 0; k < sum.variants.size(); ++k) {
+        start("case" + std::to_string(k));
+        std::string all;
+        auto &caps = sum.variants[k].fields;
+        for (std::size_t j = 0; j < caps.size(); ++j) {
+          auto c = fresh();
+          emit(c + " = extractvalue " + T + " %f, " + std::to_string(k + 1) + ", " + std::to_string(j));
+          all += ", " + ty(caps[j]) + " " + c;
+        }
+        all += args;
+        auto r = fresh();
+        emit(r + " = call " + R + " " + fname(sum.variants[k].func) + "(" + (all.empty() ? "" : all.substr(2)) + ")");
+        emit("ret " + R + " " + r);
+      }
+      start("bad");
+      emit(trap_call("reached unreachable code (compiler bug)"));
+      emit("unreachable");
+    });
+    helpers_ += "define internal " + R + " " + nm + "(" + params + ") {\nentry:\n" + body + "}\n\n";
+    return nm;
+  }
+
   // Run `body` with a fresh function state and return the code it emits
   // (helpers are generated while a function is being emitted).
   template <typename F>
@@ -675,10 +793,10 @@ private:
     return fx.allocas + fx.cur;
   }
 
-  // Equality of two values of an enum type: equal tags and, for the active
+  // Equality of two values of an enum or function type: equal tags and, for the active
   // variant only, equal payloads.
-  std::string enum_eq_helper(const TypeP &t) {
-    std::string nm = "@pg.eq.enum" + std::to_string(t->id);
+  std::string sum_eq_helper(const TypeP &t) {
+    std::string nm = "@pg.eq." + sum_of(t).id;
     if (!helper_names_.insert(nm).second) return nm;
     std::string T = ty(t);
     std::string body = helper_body([&] {
@@ -686,16 +804,16 @@ private:
       emit("%tb = extractvalue " + T + " %b, 0");
       emit("%same = icmp eq i32 %ta, %tb");
       std::string acc = "%same";
-      auto &vs = m_.enums[t->id].variants;
+      auto &vs = sum_of(t).variants;
       for (std::size_t k = 0; k < vs.size(); ++k) {
-        if (vs[k].second.empty()) continue;
+        if (vs[k].fields.empty()) continue;
         std::string fields_eq = "true";
-        for (std::size_t j = 0; j < vs[k].second.size(); ++j) {
+        for (std::size_t j = 0; j < vs[k].fields.size(); ++j) {
           std::string at = ", " + std::to_string(k + 1) + ", " + std::to_string(j);
           auto x = fresh(), y = fresh();
           emit(x + " = extractvalue " + T + " %a" + at);
           emit(y + " = extractvalue " + T + " %b" + at);
-          auto e = equal(x, y, vs[k].second[j]);
+          auto e = equal(x, y, vs[k].fields[j]);
           auto n = fresh();
           emit(n + " = and i1 " + fields_eq + ", " + e);
           fields_eq = n;
@@ -745,9 +863,9 @@ private:
       }
       return acc;
     }
-    case Type::Enum: {
+    case Type::Enum: case Type::Fn: {
       auto r = fresh();
-      emit(r + " = call i1 " + enum_eq_helper(t) + "(" + ty(t) + " " + a + ", " + ty(t) + " " + b + ")");
+      emit(r + " = call i1 " + sum_eq_helper(t) + "(" + ty(t) + " " + a + ", " + ty(t) + " " + b + ")");
       return r;
     }
     case Type::Ref: inconsistent("equality on references");
@@ -970,20 +1088,33 @@ private:
       emit(i.has_result ? opnd(i.result) + " = " + call : call);
       return;
     }
-    case Op::CallIndirect: case Op::Closure: throw Unsupported("function values and closures");
-    case Op::Variant: {
+    case Op::CallIndirect: {
+      const TypeP &t = vty(i.a);
+      if (t->kind != Type::Fn) inconsistent("indirect call of a non-function value");
+      std::string args = typed(i.a);
+      for (auto v : i.args) args += ", " + typed(v);
+      std::string call = "call " + ty(t->inner) + " " + call_helper(t) + "(" + args + ")";
+      emit(i.has_result ? opnd(i.result) + " = " + call : call);
+      return;
+    }
+    case Op::Variant: case Op::Closure: {
       // The payloads of the other variants are zero, never undefined.
       const TypeP t = rty();
-      auto &fs = payload(t, i.b);
+      u32 variant = i.b;
+      if (i.op == Op::Closure) {
+        auto &vs = sum_of(t).variants;
+        for (variant = 0; variant < vs.size() && vs[variant].func != i.a;) ++variant;
+      }
+      auto &fs = payload(t, variant);
       if (fs.size() != i.args.size()) inconsistent("variant payload arity");
       std::string T = ty(t), acc = "zeroinitializer";
       for (std::size_t k = 0; k < i.args.size(); ++k) {
         auto n = fresh();
-        emit(n + " = insertvalue " + T + " " + acc + ", " + typed(i.args[k]) + ", " + std::to_string(i.b + 1) + ", " +
+        emit(n + " = insertvalue " + T + " " + acc + ", " + typed(i.args[k]) + ", " + std::to_string(variant + 1) + ", " +
              std::to_string(k));
         acc = n;
       }
-      emit(opnd(i.result) + " = insertvalue " + T + " " + acc + ", i32 " + std::to_string(i.b) + ", 0");
+      emit(opnd(i.result) + " = insertvalue " + T + " " + acc + ", i32 " + std::to_string(variant) + ", 0");
       return;
     }
     case Op::Tag:
@@ -1166,29 +1297,34 @@ private:
       s(t->kind == Type::Struct ? " }" : t->kind == Type::Tuple ? ")" : "]");
       return;
     }
-    case Type::Enum:
-      emit("call void " + enum_show_helper(t) + "(" + ty(t) + " " + v + ")");
+    case Type::Enum: case Type::Fn:
+      emit("call void " + sum_show_helper(t) + "(" + ty(t) + " " + v + ")");
       return;
     default: throw Unsupported("printing a result of this type");
     }
   }
 
-  // Prints an enum value: `Name` or `Name(field, ...)` for its variant.
-  std::string enum_show_helper(const TypeP &t) {
-    std::string nm = "@pg.show.enum" + std::to_string(t->id);
+  // Prints a function value, `<fn name>`, or an enum value: `Name` or `Name(field, ...)` for its variant.
+  std::string sum_show_helper(const TypeP &t) {
+    std::string nm = "@pg.show." + sum_of(t).id;
     if (!helper_names_.insert(nm).second) return nm;
     std::string T = ty(t);
     std::string body = helper_body([&] {
       auto s = [&](const std::string &text) { emit("call void @pg_rt_print_str(ptr " + str(text) + ")"); };
-      auto &vs = m_.enums[t->id].variants;
+      auto &vs = sum_of(t).variants;
       emit("%tag = extractvalue " + T + " %v, 0");
       std::string sw = "switch i32 %tag, label %bad [";
       for (std::size_t k = 0; k < vs.size(); ++k) sw += " i32 " + std::to_string(k) + ", label %case" + std::to_string(k);
       emit(sw + " ]");
       for (std::size_t k = 0; k < vs.size(); ++k) {
         start("case" + std::to_string(k));
-        auto &fs = vs[k].second;
-        s(vs[k].first + (fs.empty() ? "" : "("));
+        if (t->kind == Type::Fn) {
+          s("<fn " + vs[k].name + ">");
+          emit("ret void");
+          continue;
+        }
+        auto &fs = vs[k].fields;
+        s(vs[k].name + (fs.empty() ? "" : "("));
         for (std::size_t j = 0; j < fs.size(); ++j) {
           if (j) s(", ");
           auto e = fresh();

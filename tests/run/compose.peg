@@ -1,0 +1,8 @@
+//@ result: (13, 24)
+// A closure that captures function values of its own type. Both native
+// backends refuse it (DEFERRED NATIVE-9); the interpreter runs it.
+fn compose(f: own fn(i32) -> i32, g: own fn(i32) -> i32) -> fn(i32) -> i32 = (x) => f(g(x))
+fn adder(n: i32) -> fn(i32) -> i32 = (x) => x + n
+fn twice(x: i32) -> i32 = 2 * x
+
+fn main() -> (i32, i32) = (compose(adder(3), twice)(5), compose(twice, compose(adder(1), twice))(5) + 2)

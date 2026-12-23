@@ -73,8 +73,11 @@ struct StructDef {
 
 struct VariantDef {
   std::string name;
-  std::vector<Type> fields;
+  std::vector<Type> fields;  // enum payload, or captured values
+  std::string callee;        // function values: the function called (a symbol)
 };
+// A sum: an enum, or a defunctionalized function type (spec/native.md §3) with
+// one variant per function closed over by a `pg.closure` of that type.
 struct EnumDef {
   std::string name;
   std::vector<VariantDef> variants;
@@ -87,6 +90,7 @@ struct EnumDef {
 struct Info {
   std::vector<StructDef> structs;
   std::vector<EnumDef> enums;
+  std::map<const void *, EnumDef> fns;  // by function type; name = `fn<k>`
 
   explicit Info(ModuleOp mod) {
     if (auto arr = mod->getAttrOfType<ArrayAttr>("pg.structs"))
@@ -143,6 +147,46 @@ struct Info {
     if (id >= enums.size()) throw Inconsistent("enum id out of range");
     return enums[id];
   }
+  static bool isSum(Type t) { return isa<EnumType, FnType>(t); }
+  const EnumDef *findSum(Type t) const {
+    if (auto et = dyn_cast<EnumType>(t)) return et.getId() < enums.size() ? &enums[et.getId()] : nullptr;
+    auto it = fns.find(t.getAsOpaquePointer());
+    return it == fns.end() ? nullptr : &it->second;
+  }
+  const EnumDef &sum(Type t) const {
+    if (const EnumDef *d = findSum(t)) return *d;
+    throw Inconsistent("a sum type without a definition");
+  }
+  // For helper names: `enum3`, `fn0`.
+  std::string sumName(Type t) const {
+    if (auto et = dyn_cast<EnumType>(t)) return "enum" + std::to_string(et.getId());
+    return sum(t).name;
+  }
+  EnumDef &fnSum(Type t) {
+    auto [it, fresh] = fns.try_emplace(t.getAsOpaquePointer());
+    if (fresh) it->second.name = "fn" + std::to_string(fns.size() - 1);
+    return it->second;
+  }
+  // The `pg.closure` operations of the reachable functions, by type.
+  void collectFunctions(ModuleOp mod, ArrayRef<func::FuncOp> order) {
+    for (func::FuncOp f : order)
+      for (Block &b : f.getBody())
+        for (Operation &op : b) {
+          auto c = dyn_cast<ClosureOp>(op);
+          if (!c) continue;
+          auto g = mod.lookupSymbol<func::FuncOp>(c.getCallee());
+          auto t = cast<FnType>(c.getType());
+          if (!g || g.getFunctionType().getNumInputs() != c.getCaptures().size() + t.getParams().size())
+            throw Inconsistent("closure type");
+          EnumDef &d = fnSum(t);
+          std::string callee = c.getCallee().str();
+          if (llvm::any_of(d.variants, [&](const VariantDef &v) { return v.callee == callee; })) continue;
+          auto name = g->getAttrOfType<StringAttr>("pg.name");
+          VariantDef v{name ? name.str() : callee, {}, callee};
+          for (Type p : g.getFunctionType().getInputs().take_front(c.getCaptures().size())) v.fields.push_back(p);
+          d.variants.push_back(std::move(v));
+        }
+  }
   // Field types of a tuple or struct.
   std::vector<Type> fields(Type t) const {
     if (auto tt = dyn_cast<TupleType>(t)) return {tt.getElems().begin(), tt.getElems().end()};
@@ -162,7 +206,7 @@ bool isUnit(Type t) {
 
 class Analysis {
 public:
-  Analysis(ModuleOp mod, const Info &info) : mod_(mod), info_(info) {}
+  Analysis(ModuleOp mod, Info &info) : mod_(mod), info_(info) {}
 
   // Functions reachable from the entry, in the direct emitter's order.
   std::vector<func::FuncOp> reach(func::FuncOp entry) {
@@ -211,12 +255,18 @@ public:
     if (auto rt = dyn_cast<RefType>(t)) return type(rt.getPointee(), depth + 1);
     if (auto sl = dyn_cast<SlotType>(t)) return type(sl.getElem(), depth);
     if (isa<StrType>(t)) throw Unsupported("`str`");
-    if (auto et = dyn_cast<EnumType>(t)) {
-      for (const VariantDef &v : info_.enumDef(et.getId()).variants)
+    if (Info::isSum(t)) {
+      if (isa<FnType>(t)) {
+        info_.fnSum(t);  // a type no closure has: a sum without variants
+        // Such a value would contain itself.
+        if (!open_.insert(t.getAsOpaquePointer()).second)
+          throw Unsupported("closures that capture function values of their own type");
+      }
+      for (const VariantDef &v : info_.sum(t).variants)
         for (Type e : v.fields) type(e, depth + 2);
+      open_.erase(t.getAsOpaquePointer());
       return;
     }
-    if (isa<FnType>(t)) throw Unsupported("function values");
     if (isa<PtrType>(t)) throw Unsupported("raw pointers");
     if (isa<RegionType>(t)) throw Unsupported("regions");
     throw Unsupported("type");
@@ -230,15 +280,15 @@ public:
     }
     if (isa<TupleType, StructType>(t))
       for (Type e : info_.fields(t)) equality(e);
-    if (auto et = dyn_cast<EnumType>(t))
-      for (const VariantDef &v : info_.enumDef(et.getId()).variants)
+    if (Info::isSum(t))
+      for (const VariantDef &v : info_.sum(t).variants)
         for (Type e : v.fields) equality(e);
     if (isa<RefType>(t)) throw Inconsistent("equality on references");
   }
 
   // The entry's result is printed in the interpreter's format.
   void printable(Type t) const {
-    if (isa<IntType, BoolType, CharType, FloatType>(t)) return;
+    if (isa<IntType, BoolType, CharType, FloatType, FnType>(t)) return;
     if (auto at = dyn_cast<ArrayType>(t)) {
       if (at.getLen() > 4096) throw Unsupported("printing arrays longer than 4096 elements");
       return printable(at.getElem());
@@ -265,7 +315,6 @@ public:
           Attribute v = c.getValue();
           if (isa<StringAttr>(v)) throw Unsupported("string constants");
         }
-        if (isa<CallIndirectOp, ClosureOp>(op)) throw Unsupported("function values and closures");
         if (auto c = dyn_cast<pg::CmpOp>(op)) {
           StringRef p = c.getPred();
           if ((p == "eq" || p == "ne") && !isa<IntType, BoolType>(c.getLhs().getType()))
@@ -283,7 +332,8 @@ public:
 
 private:
   ModuleOp mod_;
-  const Info &info_;
+  Info &info_;
+  mutable std::set<const void *> open_;  // function types being checked
 };
 
 //===----------------------------------------------------------------------===//
@@ -319,16 +369,19 @@ public:
     });
     // { tag, payload of variant 0, payload of variant 1, ... }: the direct
     // emitter's layout (spec/native.md §3).
-    addConversion([this, ctx, &info](EnumType t) -> std::optional<Type> {
-      if (t.getId() >= info.enums.size()) return std::nullopt;
+    auto sum = [this, ctx, &info](Type t) -> std::optional<Type> {
+      const EnumDef *d = info.findSum(t);
+      if (!d) return std::nullopt;
       SmallVector<Type> out{IntegerType::get(ctx, 32)};
-      for (const VariantDef &v : info.enums[t.getId()].variants) {
+      for (const VariantDef &v : d->variants) {
         std::optional<Type> p = literal(ctx, v.fields);
         if (!p) return std::nullopt;
         out.push_back(*p);
       }
       return LLVM::LLVMStructType::getLiteral(ctx, out);
-    });
+    };
+    addConversion([sum](EnumType t) { return sum(t); });
+    addConversion([sum](FnType t) { return sum(t); });
   }
 
 private:
@@ -472,7 +525,7 @@ public:
   Value equal(OpBuilder &b, Location l, Value x, Value y, Type t) const {
     if (isa<IntType, BoolType, CharType>(t)) return b.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::eq, x, y);
     if (isa<FloatType>(t)) return b.create<LLVM::FCmpOp>(l, LLVM::FCmpPredicate::oeq, x, y);
-    if (auto et = dyn_cast<EnumType>(t)) return call1(b, l, i(1), eqName(et), {x, y});
+    if (Info::isSum(t)) return call1(b, l, i(1), eqName(t), {x, y});
     std::vector<Type> fs;
     if (auto at = dyn_cast<ArrayType>(t)) fs.assign(at.getLen(), at.getElem());
     else fs = info_.fields(t);
@@ -494,24 +547,56 @@ public:
     return acc;
   }
 
-  static std::string eqName(EnumType t) { return "pg.eq.enum" + std::to_string(t.getId()); }
-  static std::string showName(EnumType t) { return "pg.show.enum" + std::to_string(t.getId()); }
+  std::string eqName(Type t) const { return "pg.eq." + info_.sumName(t); }
+  std::string showName(Type t) const { return "pg.show." + info_.sumName(t); }
+  std::string callName(Type t) const { return "pg.call." + info_.sumName(t); }
+
+  // pg.call.fn<k>(value, args...): call the function a function value holds.
+  // The callee counts the call's depth, so this frame does not.
+  void fnCall(OpBuilder &b, Location l, FnType t) {
+    if (!helpers_.insert(callName(t)).second) return;
+    Type T = conv(t), R = conv(t.getResult());
+    SmallVector<Type> params{T};
+    for (Type p : t.getParams()) params.push_back(conv(p));
+    auto f = internal(b, l, callName(t), R, params);
+    OpBuilder::InsertionGuard g(b);
+    Block *entry = b.createBlock(&f.getBody(), {}, params, SmallVector<Location>(params.size(), l));
+    Value v = entry->getArgument(0);
+    SmallVector<APInt> keys;
+    SmallVector<Block *> dests;
+    for (auto [k, var] : llvm::enumerate(info_.sum(t).variants)) {
+      keys.push_back(APInt(32, k));
+      dests.push_back(b.createBlock(&f.getBody(), f.getBody().end()));
+      SmallVector<Value> args;
+      for (size_t j = 0; j < var.fields.size(); ++j)
+        args.push_back(b.create<LLVM::ExtractValueOp>(
+            l, v, ArrayRef<int64_t>{static_cast<int64_t>(k) + 1, static_cast<int64_t>(j)}));
+      for (BlockArgument x : entry->getArguments().drop_front()) args.push_back(x);
+      b.create<LLVM::ReturnOp>(l, call1(b, l, R, var.callee, args));
+    }
+    Block *bad = b.createBlock(&f.getBody(), f.getBody().end());
+    call(b, l, "pg_rt_trap", {str(b, l, "reached unreachable code (compiler bug)")});
+    b.create<LLVM::UnreachableOp>(l);
+    b.setInsertionPointToEnd(entry);
+    Value tag = b.create<LLVM::ExtractValueOp>(l, v, ArrayRef<int64_t>{0});
+    SmallVector<ValueRange> none(dests.size(), ValueRange{});
+    b.create<LLVM::SwitchOp>(l, tag, bad, ValueRange{}, keys, dests, none);
+  }
 
   // ---- module-level declarations and helpers (before the conversion)
 
-  // Define the equality helper of every enum inside t.
+  // Define the equality helper of every enum and function type inside t.
   void enumEq(OpBuilder &b, Location l, Type t) {
     if (auto at = dyn_cast<ArrayType>(t)) return enumEq(b, l, at.getElem());
     if (isa<TupleType, StructType>(t))
       for (Type e : info_.fields(t)) enumEq(b, l, e);
-    auto et = dyn_cast<EnumType>(t);
-    if (!et || !helpers_.insert(eqName(et)).second) return;
-    const EnumDef &ed = info_.enumDef(et.getId());
+    if (!Info::isSum(t) || !helpers_.insert(eqName(t)).second) return;
+    const EnumDef &ed = info_.sum(t);
     for (const VariantDef &v : ed.variants)
       for (Type e : v.fields) enumEq(b, l, e);
     // Equal tags and, for the active variant only, equal payloads.
     Type T = conv(t);
-    auto f = internal(b, l, eqName(et), i(1), {T, T});
+    auto f = internal(b, l, eqName(t), i(1), {T, T});
     OpBuilder::InsertionGuard g(b);
     Block *entry = b.createBlock(&f.getBody(), {}, {T, T}, {l, l});
     Value x = entry->getArgument(0), y = entry->getArgument(1);
@@ -1268,6 +1353,38 @@ struct VariantLowering : Pat<VariantOp> {
   }
 };
 
+// A function value: the variant of the function it closes over.
+struct ClosureLowering : Pat<ClosureOp> {
+  using Pat::Pat;
+  LogicalResult matchAndRewrite(ClosureOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
+    Location l = op.getLoc();
+    Type lt = conv(op.getType());
+    const EnumDef *d = lib.info().findSum(op.getType());
+    if (!lt || !d) return failure();
+    int64_t k = 0, n = static_cast<int64_t>(d->variants.size());
+    while (k < n && d->variants[k].callee != op.getCallee()) ++k;
+    if (k == n) return failure();
+    Value acc = rw.create<LLVM::ZeroOp>(l, lt);
+    for (auto [j, v] : llvm::enumerate(a.getCaptures()))
+      acc = rw.create<LLVM::InsertValueOp>(l, acc, v, ArrayRef<int64_t>{k + 1, static_cast<int64_t>(j)});
+    rw.replaceOpWithNewOp<LLVM::InsertValueOp>(op, acc, lib.cint(rw, l, 32, k), ArrayRef<int64_t>{0});
+    return success();
+  }
+};
+
+struct CallIndirectLowering : Pat<CallIndirectOp> {
+  using Pat::Pat;
+  LogicalResult matchAndRewrite(CallIndirectOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
+    auto ft = cast<FnType>(op.getCallee().getType());
+    Type R = conv(ft.getResult());
+    if (!R) return failure();
+    Value r = lib.call1(rw, op.getLoc(), R, lib.callName(ft), a.getOperands());
+    if (op.getNumResults()) rw.replaceOp(op, r);
+    else rw.eraseOp(op);
+    return success();
+  }
+};
+
 struct TagLowering : Pat<TagOp> {
   using Pat::Pat;
   LogicalResult matchAndRewrite(TagOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
@@ -1423,12 +1540,12 @@ struct UnreachableLowering : Pat<UnreachableOp> {
 
 void print(Lib &lib, OpBuilder &b, Location l, Value v, Type t);
 
-// pg.show.enum<id>(v): `Name` or `Name(field, ...)` for the value's variant.
-void showEnum(Lib &lib, OpBuilder &b, Location l, EnumType t) {
-  if (!lib.defineOnce(Lib::showName(t))) return;
-  const EnumDef &ed = lib.info().enumDef(t.getId());
+// pg.show.<sum>(v): `<fn name>` for a function value; for an enum, `Name` or `Name(field, ...)` for the value's variant.
+void showSum(Lib &lib, OpBuilder &b, Location l, Type t) {
+  if (!lib.defineOnce(lib.showName(t))) return;
+  const EnumDef &ed = lib.info().sum(t);
   Type T = lib.conv(t);
-  auto f = lib.internal(b, l, Lib::showName(t), lib.voidTy(), {T});
+  auto f = lib.internal(b, l, lib.showName(t), lib.voidTy(), {T});
   OpBuilder::InsertionGuard g(b);
   Block *entry = b.createBlock(&f.getBody(), {}, {T}, {l});
   Value v = entry->getArgument(0);
@@ -1438,6 +1555,11 @@ void showEnum(Lib &lib, OpBuilder &b, Location l, EnumType t) {
   for (auto [k, var] : llvm::enumerate(ed.variants)) {
     keys.push_back(APInt(32, k));
     dests.push_back(b.createBlock(&f.getBody(), f.getBody().end()));
+    if (isa<FnType>(t)) {
+      s("<fn " + var.name + ">");
+      b.create<LLVM::ReturnOp>(l, ValueRange{});
+      continue;
+    }
     s(var.name + (var.fields.empty() ? "" : "("));
     for (auto [j, e] : llvm::enumerate(var.fields)) {
       if (j) s(", ");
@@ -1476,9 +1598,9 @@ void print(Lib &lib, OpBuilder &b, Location l, Value v, Type t) {
     return;
   }
   if (isa<CharType>(t)) return lib.call(b, l, "pg_rt_print_char", {v});
-  if (auto et = dyn_cast<EnumType>(t)) {
-    showEnum(lib, b, l, et);
-    lib.call(b, l, Lib::showName(et), {v});
+  if (Info::isSum(t)) {
+    showSum(lib, b, l, t);
+    lib.call(b, l, lib.showName(t), {v});
     return;
   }
   std::vector<Type> fs;
@@ -1517,6 +1639,7 @@ LowerResult lowerToLLVM(ModuleOp mod) {
     info.emplace(mod);
     Analysis an(mod, *info);
     std::vector<func::FuncOp> order = an.reach(entry);
+    info->collectFunctions(mod, order);
     for (func::FuncOp f : order) an.func(f);
     if (!isUnit(entryResult)) an.printable(entryResult);
     // Only what the entry needs is lowered (spec/native.md §2).
@@ -1553,6 +1676,7 @@ LowerResult lowerToLLVM(ModuleOp mod) {
         }
         if (auto co = dyn_cast<pg::CmpOp>(op); co && (co.getPred() == "eq" || co.getPred() == "ne"))
           lib.enumEq(b, l, co.getLhs().getType());
+        if (auto ci = dyn_cast<CallIndirectOp>(op)) lib.fnCall(b, l, cast<FnType>(ci.getCallee().getType()));
         if (auto ro = dyn_cast<RepeatOp>(op); ro && ro.getCount() > 64) lib.fill(b, l, cast<ArrayType>(ro.getType()));
       }
   }
@@ -1574,7 +1698,7 @@ LowerResult lowerToLLVM(ModuleOp mod) {
   patterns.add<FuncLowering, ConstLowering, BinLowering, UnLowering, CmpLowering, CastLowering, SlotLowering,
                LoadLowering, MoveLowering, StoreLowering, DropLowering, BorrowLowering, BorrowRefLowering,
                LoadRefLowering, StoreRefLowering, AggregateLowering<TupleOp>, AggregateLowering<StructOp>,
-               AggregateLowering<ArrayOp>, VariantLowering, TagLowering, VariantFieldLowering, RepeatLowering, ExtractLowering, ExtractIndexLowering, CallLowering,
+               AggregateLowering<ArrayOp>, VariantLowering, ClosureLowering, CallIndirectLowering, TagLowering, VariantFieldLowering, RepeatLowering, ExtractLowering, ExtractIndexLowering, CallLowering,
                BrLowering, CondBrLowering, SwitchLowering, RetLowering, TrapLowering, UnreachableLowering>(tc, ctx,
                                                                                                           lib);
   if (failed(applyFullConversion(mod, target, std::move(patterns))))

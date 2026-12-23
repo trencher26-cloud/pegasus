@@ -157,7 +157,7 @@ and result printing (spec/native.md §3–§4). Steps:
    `pg.check_index` and `pg.check_shift`.
 4. A full dialect conversion `pg` + `func` → `llvm`, one pattern per
    operation and a type converter (integers → `iN`, `bool` → `i1`, tuples
-   and structs → literal LLVM structs, enums → `{ i32 tag, payloads… }`
+   and structs → literal LLVM structs, enums and function values → `{ i32 tag, payloads… }`
    (spec/native.md §3), arrays → LLVM arrays, references and slots → `ptr`). Slots become `alloca`s, places GEPs, block arguments stay
    block arguments. Each pattern is a straight-line rewrite: a run-time
    check is a call to an internal `alwaysinline` `pg.check*` helper that

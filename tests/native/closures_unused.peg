@@ -1,0 +1,17 @@
+//@ result: (5, None, 7)
+// Function types that no closure in the program has: their values cannot
+// exist, but code handling them must still compile.
+
+enum Job {
+    Idle(i32),
+    Run(fn(i32) -> i32),
+}
+
+fn work(j: own Job) -> i32 = match j {
+    Idle(n) => n,
+    Run(f) => f(1),
+}
+
+fn call(f: (fn(bool) -> u8)?) -> u8? = None
+
+fn main() -> (i32, u8?, i32) = (work(Job.Idle(5)), call(None), work(Job.Idle(7)))
