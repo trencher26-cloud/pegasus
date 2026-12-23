@@ -238,7 +238,7 @@ public:
 
   void type(Type t, int depth = 0) const {
     if (depth > 64) throw Unsupported("type nesting too deep");
-    if (isa<IntType, BoolType, CharType>(t)) return;
+    if (isa<IntType, BoolType, CharType, StrType>(t)) return;
     if (auto ft = dyn_cast<FloatType>(t)) {
       if (ft.getKind() == kF32 || ft.getKind() == kF64) return;
       throw Unsupported("`f16` and `bf16`");
@@ -254,7 +254,6 @@ public:
     if (auto at = dyn_cast<ArrayType>(t)) return type(at.getElem(), depth + 1);
     if (auto rt = dyn_cast<RefType>(t)) return type(rt.getPointee(), depth + 1);
     if (auto sl = dyn_cast<SlotType>(t)) return type(sl.getElem(), depth);
-    if (isa<StrType>(t)) throw Unsupported("`str`");
     if (Info::isSum(t)) {
       if (isa<FnType>(t)) {
         info_.fnSum(t);  // a type no closure has: a sum without variants
@@ -288,7 +287,7 @@ public:
 
   // The entry's result is printed in the interpreter's format.
   void printable(Type t) const {
-    if (isa<IntType, BoolType, CharType, FloatType, FnType>(t)) return;
+    if (isa<IntType, BoolType, CharType, StrType, FloatType, FnType>(t)) return;
     if (auto at = dyn_cast<ArrayType>(t)) {
       if (at.getLen() > 4096) throw Unsupported("printing arrays longer than 4096 elements");
       return printable(at.getElem());
@@ -311,10 +310,6 @@ public:
     for (Block &b : f.getBody()) {
       for (BlockArgument a : b.getArguments()) type(a.getType());
       for (Operation &op : b) {
-        if (auto c = dyn_cast<ConstOp>(op)) {
-          Attribute v = c.getValue();
-          if (isa<StringAttr>(v)) throw Unsupported("string constants");
-        }
         if (auto c = dyn_cast<pg::CmpOp>(op)) {
           StringRef p = c.getPred();
           if ((p == "eq" || p == "ne") && !isa<IntType, BoolType>(c.getLhs().getType()))
@@ -348,6 +343,9 @@ public:
       return std::nullopt;
     });
     addConversion([ctx](IntType t) -> Type { return IntegerType::get(ctx, t.getBits()); });
+    addConversion([ctx](StrType) -> Type {  // bytes and length
+      return LLVM::LLVMStructType::getLiteral(ctx, {LLVM::LLVMPointerType::get(ctx), IntegerType::get(ctx, 64)});
+    });
     addConversion([ctx](CharType) -> Type { return IntegerType::get(ctx, 32); });
     addConversion([ctx](FloatType t) -> std::optional<Type> {
       if (t.getKind() == kF32) return Float32Type::get(ctx);
@@ -524,6 +522,7 @@ public:
   // Structural equality of two values of pg type t (an i1).
   Value equal(OpBuilder &b, Location l, Value x, Value y, Type t) const {
     if (isa<IntType, BoolType, CharType>(t)) return b.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::eq, x, y);
+    if (isa<StrType>(t)) return call1(b, l, i(1), "pg.eq.str", {x, y});
     if (isa<FloatType>(t)) return b.create<LLVM::FCmpOp>(l, LLVM::FCmpPredicate::oeq, x, y);
     if (Info::isSum(t)) return call1(b, l, i(1), eqName(t), {x, y});
     std::vector<Type> fs;
@@ -636,6 +635,8 @@ public:
     Type f64 = Float64Type::get(ctx_), f32 = Float32Type::get(ctx_);
     decl("pg_rt_print_float", voidTy(), {f64, i(32)}, false);
     decl("pg_rt_print_char", voidTy(), {i(32)}, false);
+    decl("pg_rt_print_text", voidTy(), {ptr(), i(64)}, false);
+    decl("memcmp", i(32), {ptr(), ptr(), i(64)}, false);
     decl("pg_rt_pow", f64, {f64, f64}, false);
     decl("pg_rt_powi", f64, {f64, i(32)}, false);
     decl("pg_rt_powif", f32, {f32, i(32)}, false);
@@ -659,9 +660,45 @@ public:
       b.setInsertionPointToEnd(ok);
       b.create<LLVM::ReturnOp>(l, ValueRange{});
     };
+    stringHelpers(b, l);
     checker("pg.check", "pg_rt_trap", {ptr()});
     checker("pg.check_index", "pg_rt_trap_index", {i(64), i(64), i(64)});
     checker("pg.check_shift", "pg_rt_trap_shift", {i(64), i(64), ptr(), i(32)});
+  }
+
+  // pg.eq.str and pg.cmp.str, the direct emitter's helpers block for block.
+  void stringHelpers(OpBuilder &b, Location l) {
+    Type S = LLVM::LLVMStructType::getLiteral(ctx_, {ptr(), i(64)});
+    auto part = [&](Value s, int64_t k) -> Value {
+      return b.create<LLVM::ExtractValueOp>(l, s, ArrayRef<int64_t>{k});
+    };
+    using P = LLVM::ICmpPredicate;
+    {
+      auto f = internal(b, l, "pg.eq.str", i(1), {S, S});
+      OpBuilder::InsertionGuard g(b);
+      Block *entry = b.createBlock(&f.getBody(), {}, {S, S}, {l, l});
+      Block *bytes = b.createBlock(&f.getBody()), *differ = b.createBlock(&f.getBody());
+      Value x = entry->getArgument(0), y = entry->getArgument(1);
+      b.setInsertionPointToEnd(entry);
+      Value n = part(x, 1), m = part(y, 1);
+      b.create<LLVM::CondBrOp>(l, b.create<LLVM::ICmpOp>(l, P::eq, n, m), bytes, differ);
+      b.setInsertionPointToEnd(bytes);
+      Value c = call1(b, l, i(32), "memcmp", {part(x, 0), part(y, 0), m});
+      b.create<LLVM::ReturnOp>(l, b.create<LLVM::ICmpOp>(l, P::eq, c, cint(b, l, 32, 0)).getResult());
+      b.setInsertionPointToEnd(differ);
+      b.create<LLVM::ReturnOp>(l, cint(b, l, 1, 0));
+    }
+    auto f = internal(b, l, "pg.cmp.str", i(32), {S, S});
+    OpBuilder::InsertionGuard g(b);
+    Block *entry = b.createBlock(&f.getBody(), {}, {S, S}, {l, l});
+    Value x = entry->getArgument(0), y = entry->getArgument(1);
+    Value n = part(x, 1), m = part(y, 1);
+    Value shorter = b.create<LLVM::ICmpOp>(l, P::ult, n, m), longer = b.create<LLVM::ICmpOp>(l, P::ugt, n, m);
+    Value min = b.create<LLVM::SelectOp>(l, shorter, n, m);
+    Value c = call1(b, l, i(32), "memcmp", {part(x, 0), part(y, 0), min});
+    Value len = b.create<LLVM::SelectOp>(l, shorter, ones(b, l, 32), b.create<LLVM::ZExtOp>(l, i(32), longer));
+    Value same = b.create<LLVM::ICmpOp>(l, P::eq, c, cint(b, l, 32, 0));
+    b.create<LLVM::ReturnOp>(l, b.create<LLVM::SelectOp>(l, same, len, c).getResult());
   }
 
   // An internal function, always created at module scope (callers may be
@@ -917,6 +954,14 @@ struct ConstLowering : Pat<ConstOp> {
       rw.replaceOp(op, lib.cint(rw, l, it.getBits(), v.getValue()));
       return success();
     }
+    if (isa<StrType>(op.getType())) {
+      auto v = dyn_cast<StringAttr>(op.getValue());
+      Type lt = conv(op.getType());
+      if (!v || !lt) return failure();
+      Value p = lib.str(rw, l, v.getValue()), n = lib.cint(rw, l, 64, v.getValue().size());
+      rw.replaceOp(op, lib.build(rw, l, lt, {p, n}));
+      return success();
+    }
     if (isa<CharType>(op.getType())) {
       auto v = dyn_cast<IntegerAttr>(op.getValue());
       if (!v) return failure();
@@ -1164,6 +1209,13 @@ struct CmpLowering : Pat<pg::CmpOp> {
       Value e = lib.equal(rw, l, x, y, t);
       if (p == "ne") e = rw.create<LLVM::XOrOp>(l, e, lib.ctrue(rw, l));
       rw.replaceOp(op, e);
+      return success();
+    }
+    if (isa<StrType>(t)) {
+      using P = LLVM::ICmpPredicate;
+      P pr = p == "lt" ? P::slt : p == "le" ? P::sle : p == "gt" ? P::sgt : P::sge;
+      Value c = lib.call1(rw, l, lib.i(32), "pg.cmp.str", {x, y});
+      rw.replaceOpWithNewOp<LLVM::ICmpOp>(op, pr, c, lib.cint(rw, l, 32, 0));
       return success();
     }
     auto it = dyn_cast<IntType>(t);
@@ -1598,6 +1650,11 @@ void print(Lib &lib, OpBuilder &b, Location l, Value v, Type t) {
     return;
   }
   if (isa<CharType>(t)) return lib.call(b, l, "pg_rt_print_char", {v});
+  if (isa<StrType>(t)) {
+    Value p = b.create<LLVM::ExtractValueOp>(l, v, ArrayRef<int64_t>{0});
+    Value n = b.create<LLVM::ExtractValueOp>(l, v, ArrayRef<int64_t>{1});
+    return lib.call(b, l, "pg_rt_print_text", {p, n});
+  }
   if (Info::isSum(t)) {
     showSum(lib, b, l, t);
     lib.call(b, l, lib.showName(t), {v});

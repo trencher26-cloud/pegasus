@@ -117,25 +117,28 @@ void pg_rt_print_float(double v, int32_t is_f32) {
   }
 }
 
-/* Print a char as the interpreter does (Rust's `{:?}`), in UTF-8. */
-void pg_rt_print_char(uint32_t c) {
-  size_t lo = 0, hi = sizeof pg_rt_escaped / sizeof pg_rt_escaped[0];
-  fputc('\'', stdout);
+/* Write c as Rust's `{:?}` writes it inside a literal quoted with `quote`:
+ * escaped if special, unprintable or combining, else in UTF-8. */
+static void put_escaped(uint32_t c, char quote) {
+  const size_t count = sizeof pg_rt_escaped / sizeof pg_rt_escaped[0];
+  size_t lo = 0, hi = count;
+  if (c == '\\' || c == (unsigned char)quote) {
+    fputc('\\', stdout);
+    fputc((int)c, stdout);
+    return;
+  }
+  if (c >= 0x20 && c < 0x7f) { fputc((int)c, stdout); return; }
+  if (c == 0) { fputs("\\0", stdout); return; }
+  if (c == '\t') { fputs("\\t", stdout); return; }
+  if (c == '\r') { fputs("\\r", stdout); return; }
+  if (c == '\n') { fputs("\\n", stdout); return; }
   while (lo < hi) {
     size_t mid = (lo + hi) / 2;
     if (c > pg_rt_escaped[mid][1]) lo = mid + 1;
     else hi = mid;
   }
-  if (c == 0) fputs("\\0", stdout);
-  else if (c == '\t') fputs("\\t", stdout);
-  else if (c == '\r') fputs("\\r", stdout);
-  else if (c == '\n') fputs("\\n", stdout);
-  else if (c == '\'') fputs("\\'", stdout);
-  else if (c == '\\') fputs("\\\\", stdout);
-  else if (lo < sizeof pg_rt_escaped / sizeof pg_rt_escaped[0] && c >= pg_rt_escaped[lo][0]) {
+  if (lo < count && c >= pg_rt_escaped[lo][0]) {
     printf("\\u{%x}", (unsigned)c);
-  } else if (c < 0x80) {
-    fputc((int)c, stdout);
   } else if (c < 0x800) {
     fputc((int)(0xc0 | c >> 6), stdout);
     fputc((int)(0x80 | (c & 63)), stdout);
@@ -149,7 +152,28 @@ void pg_rt_print_char(uint32_t c) {
     fputc((int)(0x80 | (c >> 6 & 63)), stdout);
     fputc((int)(0x80 | (c & 63)), stdout);
   }
+}
+
+/* Print a `char` as the interpreter does (Rust's `{:?}`). */
+void pg_rt_print_char(uint32_t c) {
   fputc('\'', stdout);
+  put_escaped(c, '\'');
+  fputc('\'', stdout);
+}
+
+/* Print a `str` as the interpreter does (Rust's `{:?}`). The text is
+ * well-formed UTF-8 (checked when the PIRB is read) and may contain NUL. */
+void pg_rt_print_text(const unsigned char *s, uint64_t len) {
+  fputc('"', stdout);
+  for (uint64_t i = 0; i < len;) {
+    uint32_t c = s[i];
+    unsigned n = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+    if (n > 1) c &= 0x7fu >> n;
+    for (unsigned k = 1; k < n && i + k < len; ++k) c = c << 6 | (s[i + k] & 63);
+    put_escaped(c, '"');
+    i += n;
+  }
+  fputc('"', stdout);
 }
 
 /* `x ** y` on floats: the C library's pow, which the interpreter calls too.

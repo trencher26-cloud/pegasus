@@ -123,11 +123,11 @@ if(PEGASUS_BUILD_BACKEND)
   add_test(NAME backend_abi_fixtures
     COMMAND ${PEGASUS_EXE} pirb ${CMAKE_SOURCE_DIR}/tests/native/places.peg ${CMAKE_BINARY_DIR}/places.pirb)
   add_test(NAME backend_abi_fixtures_unsupported
-    COMMAND ${PEGASUS_EXE} pirb ${CMAKE_SOURCE_DIR}/tests/run/control.peg ${CMAKE_BINARY_DIR}/control.pirb)
+    COMMAND ${PEGASUS_EXE} pirb ${CMAKE_SOURCE_DIR}/tests/run/compose.peg ${CMAKE_BINARY_DIR}/compose.pirb)
   add_test(NAME backend_abi_fixtures_bool_eq
     COMMAND ${PEGASUS_EXE} pirb ${CMAKE_SOURCE_DIR}/backend/tests/fixtures/bool_eq.peg ${CMAKE_BINARY_DIR}/bool_eq.pirb)
   add_test(NAME backend_abi
-    COMMAND abi_test ${CMAKE_BINARY_DIR}/places.pirb ${CMAKE_BINARY_DIR}/control.pirb
+    COMMAND abi_test ${CMAKE_BINARY_DIR}/places.pirb ${CMAKE_BINARY_DIR}/compose.pirb
       ${CMAKE_BINARY_DIR}/bool_eq.pirb)
   set_tests_properties(backend_abi PROPERTIES
     DEPENDS "backend_abi_fixtures;backend_abi_fixtures_unsupported;backend_abi_fixtures_bool_eq")
@@ -169,6 +169,6 @@ if(PEGASUS_BUILD_BACKEND)
   add_test(NAME native_differential
     COMMAND ${Python3_EXECUTABLE} tools/native_diff.py ${PEGASUS_EXE}
       $<TARGET_FILE:pegasus-native> $<TARGET_FILE:pegasus_rt> ${PEGASUS_DIFF_MLIR}
-      --clang ${PEGASUS_CLANG} --intops 300 --floats 150 --random 60 --seed 11
+      --clang ${PEGASUS_CLANG} --intops 300 --floats 150 --strs 100 --random 60 --seed 11
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()

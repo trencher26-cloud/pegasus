@@ -57,7 +57,24 @@ struct Reader {
   std::string str() {
     auto k = len();
     auto d = take(k);
+    if (!utf8(d, k)) fail("string is not UTF-8");
     return std::string(reinterpret_cast<const char *>(d), k);
+  }
+  // Well-formed UTF-8 (no overlong forms, surrogates or values above
+  // U+10FFFF), as the Rust reader requires.
+  static bool utf8(const std::uint8_t *d, std::size_t k) {
+    for (std::size_t i = 0; i < k;) {
+      std::uint8_t c = d[i];
+      std::size_t n = c < 0x80 ? 1 : c >= 0xc2 && c <= 0xdf ? 2 : (c & 0xf0) == 0xe0 ? 3 : c >= 0xf0 && c <= 0xf4 ? 4 : 0;
+      if (n == 0 || n > k - i) return false;
+      for (std::size_t j = 1; j < n; ++j)
+        if ((d[i + j] & 0xc0) != 0x80) return false;
+      if ((c == 0xe0 && d[i + 1] < 0xa0) || (c == 0xed && d[i + 1] > 0x9f) || (c == 0xf0 && d[i + 1] < 0x90) ||
+          (c == 0xf4 && d[i + 1] > 0x8f))
+        return false;
+      i += n;
+    }
+    return true;
   }
   U128 u128() {
     auto d = take(16);

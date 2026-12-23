@@ -32,7 +32,7 @@ native backend yet: …") — never translated approximately.
 
 | Supported | Not yet (refused) |
 |---|---|
-| all integer types (`isize`/`usize` are 64-bit), `f32`, `f64`, `bool`, `char`, tuples (unit included), structs, enums, arrays, function values `fn(A) -> R`, references `&T` / `&var T` | `f16`, `bf16` (the interpreter does not implement them either), `str`, closures that capture function values of their own type (below), raw pointers, regions |
+| all integer types (`isize`/`usize` are 64-bit), `f32`, `f64`, `bool`, `char`, `str`, tuples (unit included), structs, enums, arrays, function values `fn(A) -> R`, references `&T` / `&var T` | `f16`, `bf16` (the interpreter does not implement them either), closures that capture function values of their own type (below), raw pointers, regions |
 | constants, all binary and unary integer operations with trap / wrap / sat modes, `**`, shifts, comparisons (structural equality on tuples, structs, enums and arrays up to 1 024 elements), float arithmetic, comparisons and `**`, all lossless casts | `extern` calls |
 | slots, `load`/`store`/`move`/`drop` with field and (bounds-checked) index paths; `borrow`, reborrow, `load`/`store` through references | |
 | aggregates, `repeat`, `extract`, `extract_index`; `variant`, `tag`, `variant_field`; `closure`, `call_indirect`; direct calls; `br`, `cond_br`, `switch`, `ret`, `trap`, `unreachable` | |
@@ -60,6 +60,12 @@ The native code reproduces the reference interpreter (spec/pir.md §5):
   the interpreter's operations one for one; an exponent outside `i32` traps.
   Comparisons with NaN are false, except `!=`.
 - **`char`** — an `i32` holding a Unicode scalar value, compared unsigned.
+- **`str`** — a view: the address of its UTF-8 bytes and their number, so
+  text may contain NUL. Literals are constants in the executable, and every
+  `str` value is a view of one, so a view cannot dangle. `==` compares
+  lengths, then bytes; `<` and the others compare bytes, a prefix first.
+  Both use `memcmp`, which LLVM expands against a literal: a `match` on text
+  compiles to a length test and integer comparisons per arm.
 - **Places and references** — slots are stack allocations; a reference is
   the address of a place; `inout` writes reach the caller's storage. The
   verifier's provenance rule guarantees no reference outlives its frame, so
@@ -100,7 +106,7 @@ The native code reproduces the reference interpreter (spec/pir.md §5):
 run-time values), `pg_rt_print_int` (128-bit decimal), `pg_rt_print_str`,
 `pg_rt_print_float` (the shortest decimal that reads back, as Rust's `{:?}`;
 it rounds the exact expansion itself, because C libraries round ties
-differently), `pg_rt_print_char` (escapes from a table generated from Rust's,
+differently), `pg_rt_print_char` and `pg_rt_print_text` (escapes from a table generated from Rust's,
 kept in sync by `compiler/pir/tests/unicode_table.rs`), `pg_rt_pow`,
 `pg_rt_powi`, `pg_rt_powif`,
 the call-depth counter `pg_rt_depth`, and `pg_rt_run`, which runs the
@@ -129,7 +135,7 @@ program, the interpreter and the native executable: stdout, exit status
 and the trap message must be identical. Sources: `tests/native/*.peg`
 (must all build), `tests/run/*.peg` (build or be refused as unsupported),
 random single integer operations over all types and operators, random `f32` /
-`f64` / `char` programs, generated
+`f64` / `char` programs, random texts, generated
 programs (functions, `inout` parameters, borrowed returns, structs, enums, closures, arrays,
 loops, branches, mixed overflow modes) and, with `--mutated`, fuzzing
 corpora.

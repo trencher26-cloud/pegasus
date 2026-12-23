@@ -373,15 +373,16 @@ int main() {
     pir::Module m = programWithLoopToEntry();
     pir::Func &mf = m.funcs[1];
     auto ch = std::make_shared<pir::Type>();
-    ch->kind = pir::Type::Str;
+    ch->kind = pir::Type::Float;
+    ch->fty = pir::FloatTy::F16;
     mf.values.push_back(ch);
     pir::Block dead;
     pir::Inst c;
     c.has_result = true;
     c.result = 2;
     c.op = pir::Op::Const;
-    c.c.kind = pir::Const::Str;
-    c.c.s = "x";
+    c.c.kind = pir::Const::Float;
+    c.c.fty = pir::FloatTy::F16;
     dead.insts = {c};
     dead.term.kind = pir::Term::Trap;
     dead.term.msg = "never";
@@ -389,7 +390,7 @@ int main() {
     auto lm = pg::importModule(lctx, m);
     CHECK(mlir::succeeded(mlir::verify(*lm)), "the module with a dead block verifies");
     auto r = pg::lowerToLLVM(*lm);
-    CHECK(r.status == pg::LowerStatus::Unsupported && r.message == "string constants",
+    CHECK(r.status == pg::LowerStatus::Unsupported && r.message == "`f16` and `bf16`",
           "an unsupported operation in an unreachable block is refused");
   }
   {
