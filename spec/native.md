@@ -32,10 +32,10 @@ native backend yet: …") — never translated approximately.
 
 | Supported | Not yet (refused) |
 |---|---|
-| all integer types (`isize`/`usize` are 64-bit), `f32`, `f64`, `bool`, `char`, tuples (unit included), structs, enums, arrays, references `&T` / `&var T` | `f16`, `bf16` (the interpreter does not implement them either), `str`, function values and closures, raw pointers, regions |
-| constants, all binary and unary integer operations with trap / wrap / sat modes, `**`, shifts, comparisons (structural equality on tuples, structs, enums and arrays up to 1 024 elements), float arithmetic, comparisons and `**`, all lossless casts | `extern` calls, `call_indirect`, `closure` |
+| all integer types (`isize`/`usize` are 64-bit), `f32`, `f64`, `bool`, `char`, tuples (unit included), structs, enums, arrays, function values `fn(A) -> R`, references `&T` / `&var T` | `f16`, `bf16` (the interpreter does not implement them either), `str`, closures that capture function values of their own type (below), raw pointers, regions |
+| constants, all binary and unary integer operations with trap / wrap / sat modes, `**`, shifts, comparisons (structural equality on tuples, structs, enums and arrays up to 1 024 elements), float arithmetic, comparisons and `**`, all lossless casts | `extern` calls |
 | slots, `load`/`store`/`move`/`drop` with field and (bounds-checked) index paths; `borrow`, reborrow, `load`/`store` through references | |
-| aggregates, `repeat`, `extract`, `extract_index`; `variant`, `tag`, `variant_field`; direct calls; `br`, `cond_br`, `switch`, `ret`, `trap`, `unreachable` | |
+| aggregates, `repeat`, `extract`, `extract_index`; `variant`, `tag`, `variant_field`; `closure`, `call_indirect`; direct calls; `br`, `cond_br`, `switch`, `ret`, `trap`, `unreachable` | |
 
 ## 3. Semantics
 
@@ -74,6 +74,17 @@ The native code reproduces the reference interpreter (spec/pir.md §5):
   check). Equality compares the tags and the active payload only. The layout
   is internal: it is not an ABI, and overlapping the payloads is a later
   optimization (DEFERRED NATIVE-7).
+- **Function values** — defunctionalized. The program is closed, so a value
+  of type `fn(A) -> R` can only come from one of the reachable `closure`
+  instructions of that type; it is an enum in disguise, with one variant per
+  function and the captured values as its payload. Calling it is a `switch`
+  over the variants and a direct call (`pg.call.fn<k>`), which LLVM can
+  inline. There is no heap and no code address in a value, so nothing can
+  leak or dangle: PIR does not drop temporary closures, and the language has
+  no allocator yet. The price is a limit: a closure that captures function
+  values of its own type (`compose(f, g)`) would contain itself and is
+  refused (DEFERRED NATIVE-9). An indirect call counts one frame, as in the
+  interpreter. Printing gives `<fn name>`.
 - **Moves and drops** — `move` reads the place; `drop` has no observable
   effect, because no type in the subset has a destructor (the interpreter's
   drop trace is a test aid, not program output). PURM guarantees no use of a
@@ -119,7 +130,7 @@ and the trap message must be identical. Sources: `tests/native/*.peg`
 (must all build), `tests/run/*.peg` (build or be refused as unsupported),
 random single integer operations over all types and operators, random `f32` /
 `f64` / `char` programs, generated
-programs (functions, `inout` parameters, borrowed returns, structs, enums, arrays,
+programs (functions, `inout` parameters, borrowed returns, structs, enums, closures, arrays,
 loops, branches, mixed overflow modes) and, with `--mutated`, fuzzing
 corpora.
 

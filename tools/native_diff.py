@@ -242,6 +242,12 @@ class Gen:
             return f"(if {self.cond(vars_, d + 1)} {{ {self.expr(vars_, d + 1)} }} else {{ {self.expr(vars_, d + 1)} }})"
         if c < 0.82:  # through an enum: build a variant, match it apart
             return (f"val(mk({r.randint(0, 6)}u32, {self.expr(vars_, d + 1)}, {self.expr(vars_, d + 1)}))")
+        if c < 0.87:  # through a function value
+            # Capturing `p.a` or `arr[i]` would move all of `p` or `arr`.
+            z, plain = f"z{r.randint(0, 99)}", [v for v in vars_ if "." not in v and "[" not in v]
+            f = r.choice([f"({z}) => {self.expr(plain + [z], d + 1)}", f"({z}) => {z} +% {self.lit()}", "flip",
+                          f"adder({self.expr(vars_, d + 1)})", f"hook({self.expr(vars_, d + 1)}).run"])
+            return f"{r.choice(['ap', 'ap2'])}({f}, {self.expr(vars_, d + 1)})"
         calls = [f for f in self.funcs if f[1] == "pure"]
         if calls and c < 0.94:
             name = r.choice(calls)[0]
@@ -329,6 +335,12 @@ class Gen:
                f"fn pick(p: P, q: P, c: bool) -> in P = if c {{ p }} else {{ q }}\n",
                f"fn elem(xs: [{T}; {n}], i: usize) -> in {T} = xs[i % {n}]\n"]
         src += self.enums()
+        src += [f"struct Hook {{\n    on: bool\n    run: fn({T}) -> {T}\n}}\n",
+                f"fn flip(x: {T}) -> {T} = ~x\n",
+                f"fn adder(n: {T}) -> fn({T}) -> {T} = (x) => x +% n\n",
+                f"fn hook(n: {T}) -> Hook = Hook {{ on: true, run: (x) => x ^ n }}\n",
+                f"fn ap(f: fn({T}) -> {T}, x: {T}) -> {T} = f(x)\n",
+                f"fn ap2(f: fn({T}) -> {T}, x: {T}) -> {T} = f(f(x))\n"]
         for k in range(r.randint(2, 5)):
             name = f"f{k}"
             if r.random() < 0.35:

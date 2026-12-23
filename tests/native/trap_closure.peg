@@ -1,0 +1,8 @@
+//@ trap: stack overflow (call depth limit reached)
+// Unbounded recursion through a function value: each indirect call counts
+// one frame, as in the interpreter.
+fn forever(n: u64, f: fn(u64) -> u64) -> u64 = f(forever(n +% 1, f))
+fn main() -> u64 {
+    let step: u64 = 3
+    forever(0, (x) => x + step)
+}

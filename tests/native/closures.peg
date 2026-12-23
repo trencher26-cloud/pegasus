@@ -1,0 +1,59 @@
+//@ result: (147, 20, -7, 1001, 2, true, false, 42, 93, 9, Pair<bool> { a: false, b: true }, 11551)
+// Function values on both native paths: closures with and without captures,
+// named functions as values, higher-order and generic functions, closures
+// returned, stored in structs, enums and arrays, captured closures of another
+// type, and traps and recursion through a function value.
+
+struct Op {
+    name: char
+    run: fn(i64) -> i64
+}
+
+enum Step {
+    Done,
+    Apply(fn(i64) -> i64),
+}
+
+struct Pair<T> {
+    a: T
+    b: T
+}
+
+impl<T> Pair<T> {
+    fn map<U>(own self, f: fn(T) -> U) -> Pair<U> = Pair { a: f(self.a), b: f(self.b) }
+}
+
+fn adder(n: i64) -> fn(i64) -> i64 = (x) => x + n
+fn double(x: i64) -> i64 = 2 * x
+fn apply_twice(f: fn(i64) -> i64, x: i64) -> i64 = f(f(x))
+fn choose(big: bool) -> fn(i64) -> i64 = if big { adder(1000) } else { double }
+
+fn fold(xs: [i64; 4], start: i64, f: fn(i64, i64) -> i64) -> i64 {
+    var acc = start
+    var i: usize = 0
+    while i < 4 {
+        acc = f(acc, xs[i])
+        i += 1
+    }
+    acc
+}
+
+// Captures a function value of another type.
+fn test_after(f: own fn(i64) -> i64, limit: i64) -> fn(i64) -> bool = (x) => f(x) < limit
+
+fn step(s: own Step, x: i64) -> i64 = match s {
+    Done => x,
+    Apply(f) => f(x),
+}
+
+fn count(n: i64, tick: fn(i64) -> i64) -> i64 = if n == 0 { 0 } else { tick(count(n - 1, tick)) }
+
+fn main() -> (i64, i64, i64, i64, i64, bool, bool, i64, i64, i64, Pair<bool>, i64) {
+    let base = 7
+    let o = Op { name: '+', run: adder(10) }
+    let run = o.run
+    let small = test_after(double, 10)
+    (apply_twice((x) => x * base, 3), apply_twice(double, 5), apply_twice(adder(-4), 1), choose(true)(1), choose(false)(1),
+     small(4), small(5), run(32), step(Step.Apply((x) => x - base), 100), step(Step.Done, 9),
+     Pair { a: 1, b: 20 }.map((x) => x > 10), fold([4, 3, 2, 1], 100, (a, b) => a * 2 - b) + count(5000, adder(2)))
+}
