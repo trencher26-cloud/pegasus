@@ -141,7 +141,8 @@ with the runtime exactly as on the direct path.
 (`backend/mlir/lib/Lowering.cpp`) reproduces `backend/src/emit_llvm.cpp`:
 the same native subset (spec/native.md §2; refused with the same
 messages), integer semantics, trap messages, runtime calls, call-depth limit
-and result printing (spec/native.md §3–§4). Steps:
+and result printing (spec/native.md §3–§4). §6 lists where the code itself
+differs. Steps:
 
 1. Reachability from `pg.entry`, as the direct emitter: only functions the
    entry calls are lowered; a reachable extern is refused; the rest are
@@ -187,7 +188,37 @@ by `pegasus pirb-verify`, compiled by both backends and run, and both
 executables must produce the output and exit status it names (equality of
 enums; reading the payload of an inactive variant).
 
-## 6. Build
+## 6. Optimization
+
+`pegasus-mlir lower` optimizes the lowered module before translating it, only
+where LLVM `-O2` does not do the work itself. An optimization never changes what
+a program does: its result, which trap fires, and when. The environment
+variable `PEGASUS_MLIR_OPT=0` leaves step 2 out.
+
+1. **Constant operands** (`Lowering.cpp`). `x * c`, and unsigned `x + c` and
+   `x - c`, overflow exactly when `x` is outside a range known at compile time.
+   The check is that comparison, not the flag of a double-width product. A
+   division by a constant other than 0 and -1 is not checked.
+2. **Both arms ahead** (`Optimize.cpp`, pass `pg-speculate-checks`).
+   `if c { A } else { B }`, where both arms only compute and check, becomes:
+   compute A and B; if every check of both passes, select the result, otherwise
+   run the original `if`. The first branch is nearly always taken, so an
+   unpredictable `c` costs no misprediction. A failed check runs the original
+   code, which traps exactly as before, or not at all if the check belongs to
+   the other arm.
+   - *Allowed in an arm:* integer operations whose result is defined for every
+     operand, constant shifts, division by a constant power of two, reads of
+     variables, and checks. No calls, writes, floats or array elements.
+   - *When:* `c` tests a single bit of data (`n % 2 == 0`, `x & 8 != 0`), the
+     arms have at least one check and at most six operations. Other conditions
+     are usually predicted well, and computing both arms would then cost up to
+     2.9 times (bench/README.md, PIR0.6j). A bit of a loop counter is excluded
+     for the same reason. A function without such a branch is left as it is.
+
+Tests: `native_diff.py --branches` (values at the edge of each check, in the arm
+taken and in the other one); `mlir_unit` for what the pass must leave alone.
+
+## 7. Build
 
 `backend/mlir` builds against the pinned package (`PEGASUS_LLVM_ROOT`,
 spec/native.md §7) with the host compiler the package was built with or

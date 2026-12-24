@@ -67,6 +67,12 @@ decision by the project owner.
 | PURM-9 | A borrowed result is tied to every borrowed argument (conservative): `fn f(a: R, b: R) -> in R = a` called as `f(x, temp)` cannot be forwarded from another borrowed-return function. Per-parameter inference needs borrow contracts. | Open (PURM phase 2). |
 | PURM-10 | Overlap of a borrowed result with a later write of its source is impossible in v0.1 because non-Copy borrowed results cannot be stored (O002); storing borrows needs region-scoped borrows. | By design for v0.1. |
 
+## Grammar (found by testing)
+
+| ID | Issue | Status |
+|---|---|---|
+| GRAMMAR-B | `while n < 6 { … }` is a syntax error (P009) when the body is longer than about 256 tokens: rule B's scan (spec/grammar.md §7) takes `6 { … }` for possible generic arguments and gives up at its limit. The same holds for `n < m`. `(n < 6)` works. | Needs a decision, as it touches the grammar. Proposal: in a condition, a `{` directly after an argument ends the scan with "comparison"; no generic argument has that form. |
+
 ## Native backend v0.1 (spec/native.md)
 
 | ID | Issue | Status |
@@ -84,7 +90,7 @@ decision by the project owner.
 | NATIVE-11 | The call-depth check cost a load, two stores and a branch per call. | Closed in PIR0.6h: the depth is an argument, checked only where recursion can reach the limit. |
 | NATIVE-12 | A small copyable `in` parameter (`n: u64`) was passed by address. | Closed in PIR0.6i: passed by value up to two scalars (spec/pir.md §2.1). |
 | NATIVE-13 | `enum_small` measures 305 to 511 ms for the same loop, depending only on where the machine code lands (measured with alignment flags; the direct path happens to get the slow placement). Not a difference in the emitted code. | Tracked; look again if a real program shows it. |
-| PIR-DEPTH-1 | The `.value` wrapper of a function that takes a parameter by reference counts as a call, so recursion through such a function value reaches the depth limit earlier than the source suggests. | Harmless; revisit if the limit becomes configurable. |
+| PIR-DEPTH-1 | What counts as a call for the depth limit. Today the `.value` wrapper of a function that takes a parameter by reference counts, and a function that takes all of them by value has none, so how deep recursion through a function value gets depends on the parameter types (by a factor of up to two; it changed in PIR0.6i). A program can observe this. | Language-semantics decision: count source-level calls only, or leave the limit implementation-defined. |
 | STR-1 | Every `str` is a view of a constant. Strings built or changed at run time need ownership, lifetime and allocation rules. | Language and standard-library design. |
 | SEMA-EQ | `==` / `!=` on enums and structs: PIR and both native backends support it, but sema refuses it until the comparison traits exist (T003). | Language-design decision. |
 | TOOLCHAIN-1 | Prebuilt, hash-pinned, attested LLVM/MLIR packages (spec/native.md §7.1). Both platform packages (`linux-x86_64` `c1cb8392…`, `windows-x86_64` `4d0d4e75…`) passed the package-based CI gate on both platforms (run 45639860314: provenance, smoke test, build, ctest 16/16, lint). Builder and CI pinned to `ubuntu-24.04` (GCC 15 cannot build llvmorg-18.1.3) and `windows-2025` (Server 2025 + VS 2026, MSVC 19.52, the image the Windows package was built on). | Closed by PR #1 when `main` is green. |
@@ -98,5 +104,6 @@ decision by the project owner.
 | MLIR-1 | Operations print in MLIR's generic form (`"pg.bin"(...) <{...}>`); custom assembly formats would be easier to read. | Open (cosmetic). |
 | MLIR-2 | Lowering `pg` to LLVM through MLIR, and the three-way differential test (interpreter, direct emitter, MLIR path). | Closed: implemented in PIR0.5, second part (`pegasus-mlir lower`, `pegasus build --backend=mlir`, `native_diff.py --mlir`); merged in PR #4. |
 | MLIR-4 | The lowering reproduces the direct emitter's native subset only (spec/native.md §2: no `f16`/`bf16`, externs). Extending the subset means extending both backends together, with the three-way test. | Open (with NATIVE subset growth). |
-| MLIR-5 | No MLIR optimization passes run before lowering; LLVM `-O2` does all optimization. Running canonicalization or custom `pg` passes first needs canonicalizers and folders for the dialect. | Open. |
+| MLIR-5 | MLIR optimization passes. | First pass in PIR0.6j: both arms ahead (spec/mlir.md §6). Further ones only where a measurement shows that LLVM leaves something. |
+| MLIR-6 | The optimizations of spec/mlir.md §6 exist on the MLIR path only; the direct emitter, the default backend, does not have them. | Open: make MLIR the default backend, or bring the constant-operand checks to the direct emitter. |
 | MLIR-3 | The 128-bit division helper looped 128 times (30 to 50 times slower than compiler-rt). | Closed in PIR0.6g: hardware division, level with C (bench/README.md). |

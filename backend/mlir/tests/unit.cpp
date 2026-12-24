@@ -6,6 +6,7 @@
 #include "pirb_write.hpp"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Builders.h"
 
 #include "mlir/IR/Verifier.h"
@@ -407,6 +408,45 @@ int main() {
     m.funcs.push_back(ext);
     auto lm = pg::importModule(lctx, m);
     CHECK(pg::lowerToLLVM(*lm).status == pg::LowerStatus::Ok, "an unreachable extern is ignored");
+  }
+
+  // Computing both arms ahead (spec/mlir.md §6): `test` is the condition's
+  // operand, `then` the arm taken when its low bit is 0.
+  {
+    auto fastPaths = [&](const std::string &test, const std::string &then, const std::string &cond = "") {
+      std::string src = "llvm.func internal @pg.check(%ok: i1, %msg: !llvm.ptr) { llvm.return }\n"
+                        "llvm.func @other(i64) -> i64\n"
+                        "llvm.func @f(%n: i64, %y: i64, %msg: !llvm.ptr) -> i64 {\n"
+                        "  %zero = llvm.mlir.constant(0 : i64) : i64\n  %one = llvm.mlir.constant(1 : i64) : i64\n"
+                        "  %three = llvm.mlir.constant(3 : i64) : i64\n  %max = llvm.mlir.constant(6148914691236517205 : i64) : i64\n"
+                        "  llvm.br ^loop(%n, %zero : i64, i64)\n"
+                        "^loop(%x: i64, %i: i64):\n  %bit = llvm.and " + test + ", %one : i64\n" +
+                        (cond.empty() ? "  %c = llvm.icmp \"eq\" %bit, %zero : i64\n" : cond) +
+                        "  llvm.cond_br %c, ^then, ^else\n"
+                        "^then:\n  %ok = llvm.icmp \"ule\" %x, %max : i64\n  llvm.call @pg.check(%ok, %msg) : (i1, !llvm.ptr) -> ()\n" +
+                        then + "  llvm.br ^next(%t : i64)\n"
+                        "^else:\n  %h = llvm.lshr %x, %one : i64\n  llvm.br ^next(%h : i64)\n"
+                        "^next(%z: i64):\n  %i2 = llvm.add %i, %one : i64\n  %done = llvm.icmp \"eq\" %z, %one : i64\n"
+                        "  llvm.cond_br %done, ^end, ^loop(%z, %i2 : i64, i64)\n^end:\n  llvm.return %i : i64\n}\n";
+      mlir::MLIRContext octx;
+      octx.loadDialect<mlir::LLVM::LLVMDialect>();
+      pg::registerDialects(octx);
+      auto om = mlir::parseSourceString<mlir::ModuleOp>(src, &octx);
+      CHECK(om, "the optimizer's test module parses");
+      if (!om) return -1;
+      CHECK(pg::optimize(*om) && mlir::succeeded(mlir::verify(*om)), "it verifies after optimizing");
+      int n = 0;
+      om->walk([&](mlir::LLVM::CondBrOp br) { n += br.getBranchWeights().has_value(); });
+      return n;
+    };
+    const std::string mul = "  %t = llvm.mul %x, %three : i64\n";
+    CHECK(fastPaths("%x", mul) == 1, "a branch on a bit of data computes both arms ahead");
+    CHECK(fastPaths("%i", mul) == 0, "but not on the bit of a counter");
+    CHECK(fastPaths("%x", mul, "  %c = llvm.icmp \"ult\" %x, %y : i64\n") == 0, "nor on a comparison");
+    CHECK(fastPaths("%x", "  %t = llvm.call @other(%x) : (i64) -> i64\n") == 0, "nor with a call in an arm");
+    CHECK(fastPaths("%x", "  %t = llvm.udiv %x, %y : i64\n") == 0, "nor with a division that could trap");
+    CHECK(fastPaths("%x", "  %t = llvm.shl %x, %y : i64\n") == 0, "nor with a shift that could be undefined");
+    CHECK(fastPaths("%x", "  llvm.store %x, %msg : i64, !llvm.ptr\n  %t = llvm.mul %x, %three : i64\n") == 0, "nor with a write");
   }
 
   std::printf("mlir unit tests: %d failures\n", failures);
