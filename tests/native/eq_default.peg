@@ -1,0 +1,56 @@
+//@ result: [true, false, true, false, true, false, true, true]
+//@ output: 1
+//@ output: 1
+//@ output: 1
+//@ output: 1
+//@ output: 1
+// The default `eq` of an empty impl is the structural comparison and never
+// calls itself, however it is reached: by operator, by method, in generic code,
+// as a part of another type, or around a part with an `eq` of its own.
+use std.io
+
+struct Plain {
+    x: i32
+}
+impl Eq for Plain {}
+
+struct Custom {
+    id: i32
+    rest: i32
+}
+impl Eq for Custom {
+    fn eq(self, other: Self) -> bool {
+        io.print(self.id)
+        self.id == other.id
+    }
+}
+
+struct Mixed {
+    c: Custom
+    p: Plain
+}
+impl Eq for Mixed {}
+
+enum Tree {
+    Leaf(Mixed),
+    Two(Mixed, Mixed),
+}
+impl Eq for Tree {}
+
+fn by_method<T: Eq>(a: T, b: T) -> bool = a.eq(b)
+fn by_operator<T: Eq>(a: T, b: T) -> bool = a == b
+fn mixed(rest: i32, x: i32) -> Mixed = Mixed { c: Custom { id: 1, rest }, p: Plain { x } }
+
+fn main() -> [bool; 8] {
+    let p = Plain { x: 1 }
+    [
+        p.eq(Plain { x: 1 }),
+        by_method(p, Plain { x: 2 }),
+        mixed(1, 5).eq(mixed(2, 5)),
+        by_operator(mixed(1, 5), mixed(2, 6)),
+        by_method(Tree.Leaf(mixed(1, 5)), Tree.Leaf(mixed(2, 5))),
+        by_method(Some(mixed(1, 5)), None),
+        by_method([mixed(1, 5)], [mixed(2, 5)]),
+        by_method((mixed(1, 5), 1), (mixed(2, 5), 1)),
+    ]
+}

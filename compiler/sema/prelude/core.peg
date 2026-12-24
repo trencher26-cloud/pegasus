@@ -27,10 +27,16 @@ pub trait Copy {}
 impl<T: Copy> Copy for Option<T> {}
 impl<T: Copy, E: Copy> Copy for Result<T, E> {}
 
-/// Equality: what `==` and `!=` mean for a type (spec/semantics.md §4.9). An
-/// empty impl compares every field, in order; an impl with its own `eq` decides
-/// for itself. `!=` is always the opposite of `==`.
+/// Equality: what `==` and `!=` mean for a type (spec/semantics.md §4.9).
+///
+/// An empty impl requests structural equality: every field, in declaration
+/// order. An impl that supplies `eq` defines custom equality. `!=` is always the
+/// opposite of `==`.
 pub trait Eq {
+    // Not a recursion: this body is only used by a type whose impl is empty, and
+    // for such a type the compiler expands `==` into the comparison of its
+    // parts; it never calls `eq`. In an impl's own `eq`, `self == other` would
+    // call that `eq` again.
     fn eq(self, other: Self) -> bool = self == other
 }
 

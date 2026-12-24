@@ -1,0 +1,11 @@
+//@ trap: stack overflow (call depth limit reached)
+// An `eq` supplied by an impl is what `==` calls, so this one calls itself. An
+// empty impl, which looks like it has the same body, does not (eq_default.peg).
+struct P {
+    x: i32
+}
+impl Eq for P {
+    fn eq(self, other: Self) -> bool = self == other
+}
+
+fn main() -> bool = P { x: 1 } == P { x: 1 }
