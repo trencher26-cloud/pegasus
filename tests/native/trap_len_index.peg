@@ -1,0 +1,9 @@
+//@ trap: index out of bounds
+// The array's length is known from its type, but the index is still checked.
+
+fn main() -> usize {
+    let grid = [[1, 2, 3], [4, 5, 6]]
+    var i: usize = 1
+    i += 1
+    grid[i].len
+}

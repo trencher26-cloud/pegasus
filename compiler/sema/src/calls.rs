@@ -683,6 +683,11 @@ impl<'s, 'a> Cx<'s, 'a> {
                 );
                 Expr::error(span)
             }
+            Ty::Array(..) | Ty::Str if name == "len" => Expr {
+                span,
+                ty: Ty::Int(crate::ty::IntTy::Usize),
+                kind: ExprKind::Len(Box::new(r)),
+            },
             _ => {
                 let t = self.tys(&rt);
                 self.err("T041", span, format!("type `{t}` has no field `{name}`"));
@@ -802,10 +807,16 @@ impl<'s, 'a> Cx<'s, 'a> {
                     let Some((m, pargs)) = self.lookup_assoc(&rt, name, callee.span) else {
                         if !matches!(rt, Ty::Error) {
                             let t = self.tys(&rt);
+                            let hint = match rt {
+                                Ty::Array(..) | Ty::Str if name == "len" => {
+                                    " (`len` is a property: write `x.len`, without parentheses)"
+                                }
+                                _ => "",
+                            };
                             self.err(
                                 "T051",
                                 callee.span,
-                                format!("no method named `{name}` for type `{t}`"),
+                                format!("no method named `{name}` for type `{t}`{hint}"),
                             );
                         }
                         for a in args {

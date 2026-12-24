@@ -346,8 +346,15 @@ LogicalResult BinOp::verify() {
 }
 
 LogicalResult UnOp::verify() {
-  if (!oneOf(getKind(), {"neg", "not", "bitnot"}))
+  if (!oneOf(getKind(), {"neg", "not", "bitnot", "len"}))
     return emitOpError("unknown kind '") << getKind() << "'";
+  if (getKind() == "len") {
+    auto r = dyn_cast<IntType>(getResult().getType());
+    if (!isa<StrType>(getOperand().getType()) || !r || r.getKindName() != "usize")
+      return emitOpError("len takes a string and gives a usize");
+  } else if (getResult().getType() != getOperand().getType()) {
+    return emitOpError("result type differs from the operand's");
+  }
   return success();
 }
 

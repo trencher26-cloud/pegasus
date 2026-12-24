@@ -82,8 +82,8 @@ predecessors the importer adds an entry block (`pg.entry_trampoline`) that
 branches to it, and export drops it.
 
 Export runs the MLIR verifier first and checks every module attribute it
-reads; malformed metadata is an error, never repaired. It writes PIRB 1.0
-only: a `pg.pirb_minor` other than 0 is refused, as is any integer kind
+reads; malformed metadata is an error, never repaired. It writes the
+version the module names, up to PIRB 1.1: a higher `pg.pirb_minor` is refused, as is any integer kind
 outside 0–11 or float kind outside 0–3 (the type verifiers refuse those
 too, and the kind accessors are safe on any value).
 

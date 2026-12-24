@@ -1,6 +1,6 @@
-# The PIR bridge: PIRB 1.0 and the backend C ABI 1.0
+# The PIR bridge: PIRB 1.1 and the backend C ABI 1.0
 
-Status: **frozen** at checkpoint PIR0.4. Implemented by
+Status: 1.0 **frozen** at checkpoint PIR0.4; 1.1 (PIR0.7a) adds unary `len`. Implemented by
 `compiler/pir/src/bridge.rs` (writer and reference reader) and
 `backend/src/pirb.cpp` (C++ reader); the C ABI is
 `backend/include/pegasus/backend.h`.
@@ -39,8 +39,10 @@ block   := params:vec<id> insts:vec<inst> term
 inst    := has_result:u8 [result:id] tag:u8 operands
 ```
 
-- `major` = 1, `minor` = 0. A reader rejects a different major version and
-  a higher minor version (a minor version may only add tags).
+- `major` = 1, `minor` = 1. A reader rejects a different major version and
+  a higher minor version (a minor version may only add tags). It
+  reads lower minor versions, and refuses a tag that is newer than the version
+  the file states.
 - `flags` must equal 1 in any file a backend consumes: bit 0 = *verified*
   (set only by the Rust frontend; see §2.3);
   bits 1–63 are reserved and zero. A reader rejects a file without bit 0 and
@@ -64,7 +66,7 @@ inst    := has_result:u8 [result:id] tag:u8 operands
 | projection | 0 Field(id), 1 Index(value id) |
 | binary op | 0 add, 1 sub, 2 mul, 3 div, 4 rem, 5 pow, 6 shl, 7 shr, 8 and, 9 or, 10 xor |
 | overflow mode | 0 trap, 1 wrap, 2 sat |
-| unary op | 0 neg, 1 not, 2 bitnot |
+| unary op | 0 neg, 1 not, 2 bitnot, 3 len (since 1.1) |
 | comparison | 0 eq, 1 ne, 2 lt, 3 le, 4 gt, 5 ge |
 | terminator | 0 br(edge), 1 cond_br(cond, edge, edge), 2 switch(v, vec<(key:u128, block)>, default), 3 ret(v), 4 trap(str), 5 unreachable |
 

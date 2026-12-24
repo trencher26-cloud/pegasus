@@ -264,12 +264,12 @@ def str_program(r):
             f"fn code(s: str) -> i32 = match s {{\n{''.join(arms)}    x if x < {r.choice(lits)} => 50,\n    _ => 99,\n}}\n"
             f"fn mk(k: u8, s: str) -> E = match k {{\n    0 => E.N,\n    1 => E.S(s),\n    _ => E.P {{ a: s, b: k }},\n}}\n"
             f"fn keep(s: str) -> fn(bool) -> str = (c) => if c {{ s }} else {{ {r.choice(lits)} }}\n"
-            f"fn main() -> ([[bool; 6]; 3], [i32; {n}], str, E, bool, bool, str) {{\n"
+            f"fn main() -> ([[bool; 6]; 3], [i32; {n}], str, E, bool, bool, str, usize, usize) {{\n"
             f"    let xs = [{', '.join(lits)}]\n    var codes = [0; {n}]\n    var best = xs[0]\n    var i: usize = 0\n"
-            f"    while i < {n} {{\n        codes[i] = code(xs[i])\n        if xs[i] {r.choice(['<', '>', '<=', '>='])} best {{ best = xs[i] }}\n"
+            f"    var bytes: usize = 0\n    while i < xs.len {{\n        codes[i] = code(xs[i])\n        bytes = bytes * 7 + xs[i].len\n        if xs[i] {r.choice(['<', '>', '<=', '>='])} best {{ best = xs[i] }}\n"
             f"        i += 1\n    }}\n    let k = keep({a[0]})\n"
             f"    ([rel({a[1]}, {a[2]}), rel(best, {a[3]}), rel({a[4]}, xs[{r.randint(0, n - 1)}])], codes, best, "
-            f"mk({r.randint(0, 2)}, {a[5]}), ({a[1]}, 1) == ({a[2]}, 1), ({a[4]}, 1) != ({a[4]}, 1), k({r.choice(['true', 'false'])}))\n}}\n")
+            f"mk({r.randint(0, 2)}, {a[5]}), ({a[1]}, 1) == ({a[2]}, 1), ({a[4]}, 1) != ({a[4]}, 1), k({r.choice(['true', 'false'])}), bytes, best.len)\n}}\n")
 
 
 def depth_program(r, kind=None, over=None):

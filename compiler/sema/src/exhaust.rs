@@ -513,7 +513,7 @@ fn walk_expr(ex: &mut Ex, file: FileId, e: &Expr) {
                 walk_expr(ex, file, b);
             }
         }
-        ExprKind::Field { recv, .. } | ExprKind::TupleField { recv, .. } => {
+        ExprKind::Field { recv, .. } | ExprKind::TupleField { recv, .. } | ExprKind::Len(recv) => {
             walk_expr(ex, file, recv)
         }
         ExprKind::Index { recv, index } => {

@@ -543,6 +543,7 @@ impl<'x, 'a> Pc<'x, 'a> {
                     self.expr(b, needs_move, st);
                 }
             }
+            ExprKind::Len(recv) => self.expr(recv, false, st),
             ExprKind::Field { recv, .. } | ExprKind::TupleField { recv, .. } => {
                 // A field path of a local is a place: reading checks it,
                 // consuming a non-Copy part moves only that part.
@@ -903,7 +904,9 @@ pub fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
                 visit(b, f);
             }
         }
-        ExprKind::Field { recv, .. } | ExprKind::TupleField { recv, .. } => visit(recv, f),
+        ExprKind::Field { recv, .. } | ExprKind::TupleField { recv, .. } | ExprKind::Len(recv) => {
+            visit(recv, f)
+        }
         ExprKind::Index { recv, index } => {
             visit(recv, f);
             visit(index, f);

@@ -139,6 +139,14 @@ bool encodeUnverified(const Module &m, std::vector<std::uint8_t> &out, std::stri
             std::to_string(kPirbMajor) + "." + std::to_string(kPirbMinor) + ")";
     return false;
   }
+  if (m.minor < 1)
+    for (auto &f : m.funcs)
+      for (auto &b : f.blocks)
+        for (auto &i : b.insts)
+          if (i.op == Op::Un && i.uop == UnOp::Len) {
+            error = "unary `len` needs PIRB 1.1, the module says 1.0";
+            return false;
+          }
   W w;
   for (char c : std::string("PIRB")) w.byte(static_cast<unsigned char>(c));
   w.byte(kPirbMajor & 0xff); w.byte(kPirbMajor >> 8);

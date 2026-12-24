@@ -12,6 +12,7 @@ fn reseal(b: &mut [u8]) {
 }
 use pegasus_pir::ir::*;
 use pegasus_sema::source::FsLoader;
+use pegasus_sema::ty::IntTy;
 use std::path::Path;
 
 fn corpus() -> Vec<(String, Module, Option<FuncId>)> {
@@ -79,7 +80,7 @@ fn header_layout() {
         .unwrap_err()
         .contains("unsupported PIRB version"));
     let mut newer = b.clone();
-    newer[6] = 1;
+    newer[6] = VERSION_MINOR as u8 + 1;
     reseal(&mut newer);
     assert!(decode(&newer)
         .unwrap_err()
@@ -95,6 +96,57 @@ fn header_layout() {
     extra.insert(n, 0);
     reseal(&mut extra);
     assert!(decode(&extra).unwrap_err().contains("trailing"));
+}
+
+#[test]
+fn a_tag_needs_the_minor_version_that_added_it() {
+    // Unary `len` came with PIRB 1.1: a file that says 1.0 cannot use it, and
+    // a 1.0 file without it is still read.
+    let len = InstKind::Un {
+        op: UnOp::Len,
+        a: 0,
+    };
+    for (op, old_ok) in [(None, true), (Some(len), false)] {
+        let mut insts = vec![Inst {
+            result: Some(0),
+            kind: InstKind::Const(Const::Str("abc".into())),
+        }];
+        let mut values = vec![Type::Str];
+        if let Some(kind) = op {
+            insts.push(Inst {
+                result: Some(1),
+                kind,
+            });
+            values.push(Type::Int(IntTy::Usize));
+        }
+        let m = Module {
+            structs: vec![],
+            enums: vec![],
+            funcs: vec![Func {
+                name: "main".into(),
+                kind: FuncKind::Defined,
+                params: vec![],
+                ret: values.last().unwrap().clone(),
+                slots: vec![],
+                slot_names: vec![],
+                blocks: vec![Block {
+                    params: vec![],
+                    term: Term::Ret(insts.len() as ValueId - 1),
+                    insts,
+                }],
+                values,
+            }],
+        };
+        let new = encode(&m, Some(0)).unwrap();
+        assert_eq!(decode(&new).unwrap().module, m);
+        let mut old = new.clone();
+        old[6] = 0;
+        reseal(&mut old);
+        match decode(&old) {
+            Ok(d) => assert!(old_ok && d.minor == 0 && d.module == m),
+            Err(e) => assert!(!old_ok && e.contains("unary operator"), "{e}"),
+        }
+    }
 }
 
 /// Replace the header's `flags` field (LEB128 at byte 8) and reseal.

@@ -1423,6 +1423,10 @@ struct UnLowering : Pat<UnOp> {
     Location l = op.getLoc();
     Value x = a.getOperand();
     StringRef k = op.getKind();
+    if (k == "len") {
+      rw.replaceOpWithNewOp<LLVM::ExtractValueOp>(op, x, ArrayRef<int64_t>{1});
+      return success();
+    }
     if (k == "not") {
       rw.replaceOpWithNewOp<LLVM::XOrOp>(op, x, lib.ctrue(rw, l));
       return success();

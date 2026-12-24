@@ -1,0 +1,12 @@
+// `len` is a read-only property of arrays and strings, not a method.
+fn set(n: inout usize) {}
+
+fn errors() {
+    var a = [1, 2]
+    let m = a.len() // error: T051
+    let s = "abc".len() // error: T051
+    a.len = 3 // error: T061
+    set(&a.len) // error: T061
+    let i: i32 = a.len // error: T001
+    let t = (1, 2).len // error: T041
+}

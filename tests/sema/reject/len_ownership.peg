@@ -1,0 +1,16 @@
+// Reading `len` does not move, but the value must still be there; and the
+// length is a new value, not a part of the array that could be borrowed.
+struct Own {
+    items: [i32; 4]
+}
+
+fn eat(o: own Own) {}
+
+fn moved() {
+    let o = Own { items: [1, 2, 3, 4] }
+    let fine = o.items.len
+    eat(o)
+    let gone = o.items.len // error: O001
+}
+
+fn borrowed(a: [i32; 2]) -> in usize = a.len // error: O005

@@ -1,0 +1,34 @@
+// `x.len` of arrays and strings is a `usize`; it moves nothing. A trait's own
+// `len` method and a struct's own `len` field are something else.
+struct Own {
+    items: [i32; 4]
+    len: u8
+}
+
+trait Measure {
+    fn len(self) -> i32
+}
+impl Measure for str {
+    fn len(self) -> i32 = -1
+}
+
+const WIDTH: usize = "four".len
+
+fn eat(o: own Own) {}
+
+fn same<T, const N: usize>(a: [T; N], b: [T; N]) -> bool
+    requires a.len == b.len
+{
+    a.len == b.len
+}
+
+fn uses() -> usize {
+    let o = Own { items: [1, 2, 3, 4], len: 9 }
+    let n: usize = o.items.len
+    let field: u8 = o.len
+    let method: i32 = "abc".len()
+    eat(o)
+    n + "abc".len + [[0u8; 3]; 2].len + WIDTH
+}
+
+fn main() -> usize = uses()

@@ -231,7 +231,7 @@ pub(crate) fn zonk_expr(tab: &InferTable, e: &mut Expr, un: &mut Option<Span>) {
                 zonk_expr(tab, b, un);
             }
         }
-        ExprKind::Field { recv, .. } | ExprKind::TupleField { recv, .. } => {
+        ExprKind::Field { recv, .. } | ExprKind::TupleField { recv, .. } | ExprKind::Len(recv) => {
             zonk_expr(tab, recv, un)
         }
         ExprKind::Index { recv, index } => {

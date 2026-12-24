@@ -311,6 +311,26 @@ fn operation_and_overflow_mode_legality() {
 #[test]
 fn every_instruction_kind_is_type_checked() {
     let k = |v, t: IntTy| inst(v, InstKind::Const(Const::Int(1, t)));
+    // Un: the length of something that is not a `str`; a length that is not
+    // a `usize`.
+    let len = || {
+        inst(
+            1,
+            InstKind::Un {
+                op: UnOp::Len,
+                a: 0,
+            },
+        )
+    };
+    rejects(
+        &single(vec![k(0, IntTy::U32), len()], vec![U32, U32], U32, 1),
+        "Len",
+    );
+    let text = inst(0, InstKind::Const(Const::Str("abc".into())));
+    rejects(
+        &single(vec![text, len()], vec![Type::Str, U32], U32, 1),
+        "type",
+    );
     // Un: negation of an unsigned value, logical not of an integer.
     rejects(
         &single(
