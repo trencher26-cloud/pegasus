@@ -131,6 +131,7 @@ if(PEGASUS_BUILD_BACKEND)
       ${CMAKE_BINARY_DIR}/bool_eq.pirb)
   set_tests_properties(backend_abi PROPERTIES
     DEPENDS "backend_abi_fixtures;backend_abi_fixtures_unsupported;backend_abi_fixtures_bool_eq")
+  add_test(NAME runtime_div128 COMMAND div128_test)
   # The MLIR dialect and PIRB importer (spec/mlir.md): on by default when
   # PEGASUS_LLVM_ROOT is the pinned package, which provides MLIR.
   if(PEGASUS_LLVM_ROOT)
@@ -169,7 +170,7 @@ if(PEGASUS_BUILD_BACKEND)
   add_test(NAME native_differential
     COMMAND ${Python3_EXECUTABLE} tools/native_diff.py ${PEGASUS_EXE}
       $<TARGET_FILE:pegasus-native> $<TARGET_FILE:pegasus_rt> ${PEGASUS_DIFF_MLIR}
-      --clang ${PEGASUS_CLANG} --intops 300 --floats 150 --strs 100 --places 80 --large 60 --random 60 --seed 11
+      --clang ${PEGASUS_CLANG} --intops 300 --floats 150 --strs 100 --places 80 --div128 40 --large 60 --random 60 --seed 11
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   # The same with every aggregate kept in memory (spec/native.md §3): the
   # threshold changes speed, never meaning.

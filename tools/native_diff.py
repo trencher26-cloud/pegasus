@@ -19,7 +19,7 @@ on which programs are outside the native subset. Sources of programs:
            whatever the frontend accepts and the backend supports must match
 
 Usage: tools/native_diff.py <pegasus> <pegasus-native> <runtime> [--mlir PEGASUS_MLIR]
-       [--intops N] [--floats N] [--strs N] [--places N] [--large N] [--random N] [--seed S] [--mutated FILE] [--clang CLANG] [--keep DIR]
+       [--intops N] [--floats N] [--strs N] [--places N] [--div128 N] [--large N] [--random N] [--seed S] [--mutated FILE] [--clang CLANG] [--keep DIR]
 """
 import argparse, glob, os, random, subprocess, sys, tempfile
 from decimal import Decimal
@@ -35,7 +35,7 @@ NO_MAIN = "has no `fn main()`"
 #   run:     must match, except the programs of RUN_UNSUPPORTED, which may be
 #            outside the native subset (both backends refusing them).
 #   intops:  generated within the subset, must match.
-#   floats, strs, places, large: generated within the subset, must match.
+#   floats, strs, places, large, div128: generated within the subset, must match.
 #   random:  generated within the subset; the interpreter's step limit may
 #            stop one (not language semantics, spec/native.md §5).
 #   mutated: programs `pegasus check` accepted may also be outside the
@@ -51,6 +51,7 @@ ALLOWED = {
     "floats": {"match"},
     "strs": {"match"},
     "places": {"match"},
+    "div128": {"match"},
     "large": {"match"},
     "mutated": {"match", "unsupported", "step-limit", "no-main"},
 }
@@ -264,6 +265,40 @@ def str_program(r):
             f"        i += 1\n    }}\n    let k = keep({a[0]})\n"
             f"    ([rel({a[1]}, {a[2]}), rel(best, {a[3]}), rel({a[4]}, xs[{r.randint(0, n - 1)}])], codes, best, "
             f"mk({r.randint(0, 2)}, {a[5]}), ({a[1]}, 1) == ({a[2]}, 1), ({a[4]}, 1) != ({a[4]}, 1), k({r.choice(['true', 'false'])}))\n}}\n")
+
+
+def div_program(r):
+    """128-bit `/` and `%`: operands of every size, constant divisors (powers
+    of two among them), signs, MIN and -1, and division by zero."""
+    U, M = 1 << 128, 1 << 127
+
+    def any_of(bits):
+        return r.choice([r.getrandbits(bits), (1 << (bits - 1)), (1 << bits) - 1, (1 << (bits - 1)) + 1])
+
+    def u():
+        return any_of(r.choice([1, 8, 32, 33, 63, 64, 65, 66, 96, 127, 128]))
+
+    def s():
+        v = r.choice([u() % M, -(u() % M), -M, M - 1, -1, 1, 0])
+        return f"(0 - {-v}i128)" if -M < v < 0 else "(-170141183460469231731687303715884105728i128)" if v == -M else f"{v}i128"
+
+    consts = [r.choice([1 << r.randrange(128), u() or 3]) for _ in range(6)]
+    fs = "".join(f"fn c{k}(x: u128) -> (u128, u128) = (x / {c}, x % {c})\n" for k, c in enumerate(consts))
+    n = 8
+    us, ds = [u() for _ in range(n)], [u() or 1 for _ in range(n)]
+    pairs = ", ".join(f"({s()}, {s()})" for _ in range(4))
+    zero = r.random() < 0.1
+    return (f"{fs}fn u(x: u128, y: u128) -> (u128, u128) = (x / y, x % y)\n"
+            f"fn s(x: i128, y: i128) -> (i128, i128) = if y == 0 || (y == -1 && x < -170141183460469231731687303715884105727) "
+            f"{{ (0, x {'/' if zero else '^'} y) }} else {{ (x / y, x % y) }}\n"
+            f"fn main() -> ([(u128, u128); {n}], [(i128, i128); 4], [(u128, u128); 6], i128, u128) {{\n"
+            f"    let xs: [u128; {n}] = [{', '.join(map(str, us))}]\n    let ys: [u128; {n}] = [{', '.join(map(str, ds))}]\n"
+            f"    let ps: [(i128, i128); 4] = [{pairs}]\n"
+            f"    var a = [(0u128, 0u128); {n}]\n    var i: usize = 0\n    var acc: u128 = {u()}\n"
+            f"    while i < {n} {{\n        a[i] = u(xs[i], ys[i])\n"
+            f"        acc = acc *% 6364136223846793005 +% (xs[i] ^ acc) / (ys[{n - 1} - i] | 1) +% acc % ys[i]\n        i += 1\n    }}\n"
+            f"    var b = [(0i128, 0i128); 4]\n    i = 0\n    while i < 4 {{\n        b[i] = s(ps[i].0, ps[i].1)\n        i += 1\n    }}\n"
+            f"    (a, b, [{', '.join(f'c{k}(xs[{k}])' for k in range(6))}], ps[0].0 % (ps[1].1 | 1), acc)\n}}\n")
 
 
 def place_program(r):
@@ -622,6 +657,7 @@ def main():
     ap.add_argument("--floats", type=int, default=0)
     ap.add_argument("--strs", type=int, default=0)
     ap.add_argument("--places", type=int, default=0)
+    ap.add_argument("--div128", type=int, default=0)
     ap.add_argument("--large", type=int, default=0)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--clang", default="clang")
@@ -671,6 +707,12 @@ def main():
         open(p, "w", encoding="utf-8").write(src)
         st, d = run.compare(p)
         tally("places", st, d, f"plc{k}", src)
+    for k in range(a.div128):
+        src = div_program(r)
+        p = os.path.join(work, f"div{k}.peg")
+        open(p, "w", encoding="utf-8").write(src)
+        st, d = run.compare(p)
+        tally("div128", st, d, f"div{k}", src)
     for k in range(a.large):
         src = large_program(r)
         p = os.path.join(work, f"lrg{k}.peg")
