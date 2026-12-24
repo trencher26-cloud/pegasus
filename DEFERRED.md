@@ -96,4 +96,4 @@ decision by the project owner.
 | MLIR-2 | Lowering `pg` to LLVM through MLIR, and the three-way differential test (interpreter, direct emitter, MLIR path). | Closed: implemented in PIR0.5, second part (`pegasus-mlir lower`, `pegasus build --backend=mlir`, `native_diff.py --mlir`); merged in PR #4. |
 | MLIR-4 | The lowering reproduces the direct emitter's native subset only (spec/native.md §2: no `f16`/`bf16`, externs). Extending the subset means extending both backends together, with the three-way test. | Open (with NATIVE subset growth). |
 | MLIR-5 | No MLIR optimization passes run before lowering; LLVM `-O2` does all optimization. Running canonicalization or custom `pg` passes first needs canonicalizers and folders for the dialect. | Open. |
-| MLIR-3 | The 128-bit division helper loops 128 times on every platform (review of PR #2); measured at 30 to 50 times compiler-rt (bench/README.md); consider a faster path where compiler-rt is available. | Open. |
+| MLIR-3 | The 128-bit division helper looped 128 times (30 to 50 times slower than compiler-rt). | Closed in PIR0.6g: hardware division, level with C (bench/README.md). |

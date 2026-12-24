@@ -630,6 +630,13 @@ private:
       emit(nz + " = icmp ne " + T + " " + b + ", 0");
       check(nz, trap_call(i.bop == BinOp::Div ? "attempt to divide by zero"
                                                : "attempt to calculate the remainder with a divisor of zero"));
+      // An unsigned division by a constant power of two is a shift.
+      if (w == 128 && !sg)
+        if (unsigned k = power_of_two(b); k < 128) {
+          if (i.bop == BinOp::Div) emit(r + " = lshr i128 " + a + ", " + std::to_string(k));
+          else emit(r + " = and i128 " + a + ", " + lit(k < 64 ? U128{(1ull << k) - 1, 0} : U128{~0ull, (1ull << (k - 64)) - 1}, 128));
+          return;
+        }
       // 128-bit division goes through our own IR helper: LLVM lowers
       // `udiv/sdiv/urem/srem i128` to compiler-rt calls (__divti3 ...),
       // which MSVC's runtime does not provide (spec/native.md §3).
@@ -699,43 +706,51 @@ private:
   // unless the base is an unsigned 0 or 1; otherwise the exact power must
   // fit the type. |x| >= 2 overflows within the type's bit width, so the
   // multiplication loop is bounded; 0, 1 and -1 are answered directly.
-  // 128-bit `udiv`, `urem`, `sdiv`, `srem` (truncating, as LLVM's), in IR
-  // that LLVM expands inline: restoring shift-subtract division over 128
-  // bits. Callers have already excluded a zero divisor and, for `sdiv`,
-  // MIN / -1; `srem` by -1 never reaches here (the caller divides by 1).
+  // 128-bit `udiv`, `urem`, `sdiv`, `srem` (truncating, as LLVM's): one
+  // 64-bit division when both operands fit, otherwise the runtime.
+  // log2 of a literal operand that is a power of two, else 128.
+  static unsigned power_of_two(const std::string &literal) {
+    if (literal.empty() || literal[0] < '0' || literal[0] > '9') return 128;
+    for (unsigned k = 0; k < 127; ++k)
+      if (literal == lit(k < 64 ? U128{1ull << k, 0} : U128{0, 1ull << (k - 64)}, 128)) return k;
+    return 128;
+  }
   std::string div128_helper(const char *op) {
     std::string nm = std::string("@pg.") + op + "128";
     if (!helper_names_.insert(nm).second) return nm;
     if (helper_names_.insert("@pg.udivmod128").second) {
+      // Little-endian halves, which is how the targets store an i128.
+      decls_.insert("declare void @pg_rt_udivmod128(i64, i64, i64, i64, ptr nocapture) nounwind");
       helpers_ +=
           "define internal { i128, i128 } @pg.udivmod128(i128 %n, i128 %d) {\n"
           "entry:\n"
-          "  br label %loop\n"
-          "loop:\n"
-          "  %i = phi i32 [ 127, %entry ], [ %i.next, %loop ]\n"
-          "  %q = phi i128 [ 0, %entry ], [ %q.next, %loop ]\n"
-          "  %r = phi i128 [ 0, %entry ], [ %r.next, %loop ]\n"
-          "  %sh = zext i32 %i to i128\n"
-          "  %bit = lshr i128 %n, %sh\n"
-          "  %b1 = and i128 %bit, 1\n"
-          // 2r + bit can exceed 128 bits when d > 2^127: the carry out of the
-          // shift then means the true value is >= 2^128 > d.
-          "  %carry = icmp slt i128 %r, 0\n"
-          "  %r2 = shl i128 %r, 1\n"
-          "  %r3 = or i128 %r2, %b1\n"
-          "  %ge0 = icmp uge i128 %r3, %d\n"
-          "  %ge = or i1 %carry, %ge0\n"
-          "  %r4 = sub i128 %r3, %d\n"
-          "  %r.next = select i1 %ge, i128 %r4, i128 %r3\n"
-          "  %qbit = shl i128 1, %sh\n"
-          "  %q2 = or i128 %q, %qbit\n"
-          "  %q.next = select i1 %ge, i128 %q2, i128 %q\n"
-          "  %i.next = sub i32 %i, 1\n"
-          "  %done = icmp eq i32 %i, 0\n"
-          "  br i1 %done, label %out, label %loop\n"
-          "out:\n"
-          "  %res0 = insertvalue { i128, i128 } poison, i128 %q.next, 0\n"
-          "  %res = insertvalue { i128, i128 } %res0, i128 %r.next, 1\n"
+          "  %out = alloca [2 x i128]\n"
+          "  %nl = trunc i128 %n to i64\n"
+          "  %dl = trunc i128 %d to i64\n"
+          "  %both = or i128 %n, %d\n"
+          "  %small = icmp ult i128 %both, 18446744073709551616\n"
+          "  br i1 %small, label %one, label %two\n"
+          "one:\n"
+          "  %q1 = udiv i64 %nl, %dl\n"
+          "  %r1 = urem i64 %nl, %dl\n"
+          "  %q1w = zext i64 %q1 to i128\n"
+          "  %r1w = zext i64 %r1 to i128\n"
+          "  br label %done\n"
+          "two:\n"
+          "  %ns = lshr i128 %n, 64\n"
+          "  %nh = trunc i128 %ns to i64\n"
+          "  %ds = lshr i128 %d, 64\n"
+          "  %dh = trunc i128 %ds to i64\n"
+          "  call void @pg_rt_udivmod128(i64 %nl, i64 %nh, i64 %dl, i64 %dh, ptr %out)\n"
+          "  %q2 = load i128, ptr %out\n"
+          "  %rp = getelementptr inbounds [2 x i128], ptr %out, i32 0, i32 1\n"
+          "  %r2 = load i128, ptr %rp\n"
+          "  br label %done\n"
+          "done:\n"
+          "  %q = phi i128 [ %q1w, %one ], [ %q2, %two ]\n"
+          "  %r = phi i128 [ %r1w, %one ], [ %r2, %two ]\n"
+          "  %res0 = insertvalue { i128, i128 } poison, i128 %q, 0\n"
+          "  %res = insertvalue { i128, i128 } %res0, i128 %r, 1\n"
           "  ret { i128, i128 } %res\n"
           "}\n\n";
     }

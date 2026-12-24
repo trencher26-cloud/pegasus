@@ -830,6 +830,8 @@ public:
     decl("pg_rt_print_char", voidTy(), {i(32)}, false);
     decl("pg_rt_print_text", voidTy(), {ptr(), i(64)}, false);
     decl("memcmp", i(32), {ptr(), ptr(), i(64)}, false);
+    // Little-endian halves, which is how the targets store an i128.
+    decl("pg_rt_udivmod128", voidTy(), {i(64), i(64), i(64), i(64), ptr()}, false);
     decl("pg_rt_pow", f64, {f64, f64}, false);
     decl("pg_rt_powi", f64, {f64, i(32)}, false);
     decl("pg_rt_powif", f32, {f32, i(32)}, false);
@@ -902,8 +904,8 @@ public:
     return b.create<LLVM::LLVMFuncOp>(l, name, LLVM::LLVMFunctionType::get(ret, args), LLVM::Linkage::Internal);
   }
 
-  // 128-bit udiv/urem/sdiv/srem in IR (spec/native.md §3): restoring
-  // shift-subtract division, the direct emitter's helper block for block.
+  // 128-bit `udiv`, `urem`, `sdiv`, `srem` (truncating, as LLVM's): one 64-bit
+  // division when both operands fit, otherwise the runtime.
   std::string div128(OpBuilder &b, Location l, StringRef op) {
     std::string nm = "pg." + op.str() + "128";
     if (!helpers_.insert(nm).second) return nm;
@@ -911,35 +913,35 @@ public:
     if (helpers_.insert("pg.udivmod128").second) {
       auto f = internal(b, l, "pg.udivmod128", pair, {T, T});
       OpBuilder::InsertionGuard g(b);
+      Type two = LLVM::LLVMArrayType::get(T, 2), w64 = i(64);
       Block *entry = b.createBlock(&f.getBody(), {}, {T, T}, {l, l});
-      Block *loop = b.createBlock(&f.getBody(), {}, {i(32), T, T}, {l, l, l});
-      Block *out = b.createBlock(&f.getBody());
+      Block *small = b.createBlock(&f.getBody()), *full = b.createBlock(&f.getBody());
+      Block *done = b.createBlock(&f.getBody(), {}, {T, T}, {l, l});
       Value n = entry->getArgument(0), d = entry->getArgument(1);
       b.setInsertionPointToEnd(entry);
-      b.create<LLVM::BrOp>(l, ValueRange{cint(b, l, 32, 127), cint(b, l, 128, 0), cint(b, l, 128, 0)}, loop);
-      b.setInsertionPointToEnd(loop);
-      Value iv = loop->getArgument(0), q = loop->getArgument(1), r = loop->getArgument(2);
-      Value sh = b.create<LLVM::ZExtOp>(l, T, iv);
-      Value bit = b.create<LLVM::LShrOp>(l, n, sh);
-      Value b1 = b.create<LLVM::AndOp>(l, bit, cint(b, l, 128, 1));
-      // 2r + bit can exceed 128 bits when d > 2^127: the carry out of the
-      // shift then means the true value is >= 2^128 > d.
-      Value carry = b.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::slt, r, cint(b, l, 128, 0));
-      Value r2 = b.create<LLVM::ShlOp>(l, r, cint(b, l, 128, 1));
-      Value r3 = b.create<LLVM::OrOp>(l, r2, b1);
-      Value ge0 = b.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::uge, r3, d);
-      Value ge = b.create<LLVM::OrOp>(l, carry, ge0);
-      Value r4 = b.create<LLVM::SubOp>(l, r3, d);
-      Value rn = b.create<LLVM::SelectOp>(l, ge, r4, r3);
-      Value qbit = b.create<LLVM::ShlOp>(l, cint(b, l, 128, 1), sh);
-      Value q2 = b.create<LLVM::OrOp>(l, q, qbit);
-      Value qn = b.create<LLVM::SelectOp>(l, ge, q2, q);
-      Value in = b.create<LLVM::SubOp>(l, iv, cint(b, l, 32, 1));
-      Value done = b.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::eq, iv, cint(b, l, 32, 0));
-      b.create<LLVM::CondBrOp>(l, done, out, ValueRange{}, loop, ValueRange{in, qn, rn});
-      b.setInsertionPointToEnd(out);
-      Value res = b.create<LLVM::InsertValueOp>(l, b.create<LLVM::PoisonOp>(l, pair), qn, ArrayRef<int64_t>{0});
-      res = b.create<LLVM::InsertValueOp>(l, res, rn, ArrayRef<int64_t>{1});
+      Value out = b.create<LLVM::AllocaOp>(l, ptr(), two, cint(b, l, 64, 1), 0);
+      Value nl = b.create<LLVM::TruncOp>(l, w64, n), dl = b.create<LLVM::TruncOp>(l, w64, d);
+      Value fits = b.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::ult, b.create<LLVM::OrOp>(l, n, d),
+                                          cint(b, l, 128, APInt::getOneBitSet(128, 64)));
+      b.create<LLVM::CondBrOp>(l, fits, small, full);
+      b.setInsertionPointToEnd(small);
+      Value q1 = b.create<LLVM::ZExtOp>(l, T, b.create<LLVM::UDivOp>(l, nl, dl));
+      Value r1 = b.create<LLVM::ZExtOp>(l, T, b.create<LLVM::URemOp>(l, nl, dl));
+      b.create<LLVM::BrOp>(l, ValueRange{q1, r1}, done);
+      b.setInsertionPointToEnd(full);
+      auto high = [&](Value v) -> Value {
+        return b.create<LLVM::TruncOp>(l, w64, b.create<LLVM::LShrOp>(l, v, cint(b, l, 128, 64)));
+      };
+      Value nh = high(n), dh = high(d);
+      call(b, l, "pg_rt_udivmod128", {nl, nh, dl, dh, out});
+      Value q2 = b.create<LLVM::LoadOp>(l, T, out);
+      Value rp = b.create<LLVM::GEPOp>(l, ptr(), two, out, ArrayRef<LLVM::GEPArg>{0, 1}, true);
+      Value r2 = b.create<LLVM::LoadOp>(l, T, rp);
+      b.create<LLVM::BrOp>(l, ValueRange{q2, r2}, done);
+      b.setInsertionPointToEnd(done);
+      Value res = b.create<LLVM::InsertValueOp>(l, b.create<LLVM::PoisonOp>(l, pair), done->getArgument(0),
+                                                ArrayRef<int64_t>{0});
+      res = b.create<LLVM::InsertValueOp>(l, res, done->getArgument(1), ArrayRef<int64_t>{1});
       b.create<LLVM::ReturnOp>(l, res);
     }
     auto f = internal(b, l, nm, T, {T, T});
@@ -1315,6 +1317,15 @@ struct BinLowering : Pat<BinOp> {
       bool div = k == "div";
       Value nz = rw.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::ne, y, lib.cint(rw, l, w, 0));
       lib.check(rw, l, nz, div ? "attempt to divide by zero" : "attempt to calculate the remainder with a divisor of zero");
+      // An unsigned division by a constant power of two is a shift.
+      if (auto c = op.getRhs().getDefiningOp<ConstOp>(); c && w == 128 && !sg)
+        if (auto n = dyn_cast<IntegerAttr>(c.getValue()); n && n.getValue().isPowerOf2()) {
+          APInt p = n.getValue().zextOrTrunc(128);
+          r = div ? rw.create<LLVM::LShrOp>(l, x, lib.cint(rw, l, 128, p.logBase2())).getResult()
+                  : rw.create<LLVM::AndOp>(l, x, lib.cint(rw, l, 128, p - 1)).getResult();
+          rw.replaceOp(op, r);
+          return success();
+        }
       // 128-bit division goes through the IR helper (spec/native.md §3).
       auto divide = [&](StringRef name, Value p, Value q) -> Value {
         if (w == 128) return lib.call1(rw, l, T, lib.div128(rw, l, name), {p, q});

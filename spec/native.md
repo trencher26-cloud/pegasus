@@ -48,10 +48,11 @@ The native code reproduces the reference interpreter (spec/pir.md §5):
   traps and `MIN % -1` is 0; a shift by at least the bit width traps; `**`
   traps unless the exact power fits (an exponent beyond `u32` traps unless
   the base is an unsigned 0 or 1); unsigned negation traps. 128-bit
-  division and remainder are computed by an IR helper (restoring
-  shift-subtract division) instead of LLVM's `i128` `div`/`rem`, which
-  lower to compiler-rt calls (`__divti3`, …) that MSVC's runtime lacks; the
-  same code runs on every platform.
+  division does not use LLVM's `udiv i128`, which becomes compiler-rt calls
+  that MSVC lacks: operands that fit 64 bits take one 64-bit division inline,
+  others call the runtime's `pg_rt_udivmod128` (at most two 128-by-64
+  divisions, in hardware on x86-64, with a portable version elsewhere), and an
+  unsigned division by a constant power of two is a shift.
 - **Floats** — IEEE 754 binary32 / binary64, never with fast-math flags.
   `+ - * /` are the LLVM operations; `%` (C `fmod`) and `**` with a float
   exponent (the C library's `pow`) are computed in `f64` and rounded, as in
@@ -84,7 +85,8 @@ The native code reproduces the reference interpreter (spec/pir.md §5):
   storage, so that a loop may permute its parameters. None of this is visible
   to the program, and trap order does not change. LLVM handles aggregate
   *values* one element at a time, at more than linear cost; the threshold was
-  measured (bench/README.md). `PEGASUS_LARGE_LEAVES` overrides it for tests.
+  measured (bench/README.md); it counts scalars, not bytes, and is a heuristic
+  for the x86-64 targets measured, not an optimum for every target. `PEGASUS_LARGE_LEAVES` overrides it for tests.
 - **Enums** — a value is `{ i32 tag, payload 0, payload 1, … }`, with one
   payload struct per variant (empty for a variant without fields). `variant`
   zeroes the payloads of the other variants (in a large value they stay
@@ -117,7 +119,7 @@ The native code reproduces the reference interpreter (spec/pir.md §5):
 ## 4. Runtime (`backend/runtime/pegasus_rt.c`)
 
 `pg_rt_trap`, `pg_rt_trap_shift`, `pg_rt_trap_index` (messages with
-run-time values), `pg_rt_print_int` (128-bit decimal), `pg_rt_print_str`,
+run-time values), `pg_rt_print_int` (128-bit decimal), `pg_rt_udivmod128`, `pg_rt_print_str`,
 `pg_rt_print_float` (the shortest decimal that reads back, as Rust's `{:?}`;
 it rounds the exact expansion itself, because C libraries round ties
 differently), `pg_rt_print_char` and `pg_rt_print_text` (escapes from a table generated from Rust's,

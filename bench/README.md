@@ -8,6 +8,21 @@ shared CI machines are too noisy to gate on.
 C is the yardstick, not an equal: Pegasus also checks overflow, bounds, shift
 amounts and call depth.
 
+## Reading these results
+
+- Timings and one-off stress runs named "checked locally" in the changelogs
+  come from the author's machine. CI repeats the fixed tests and a smaller
+  random set, not those runs.
+- The large-value threshold counts scalars, not bytes. It is a measured
+  heuristic for x86-64, to be measured again for another target.
+
+## PIR0.6g, 2026-12-24 (128-bit division)
+
+Same machine and method. `div128` runs in 0.05 s (direct) and 0.08 s (MLIR)
+instead of 2.8–2.9 s; C takes 0.06 s. The other programs do not divide 128-bit
+numbers. The largest measured cost left is the call-depth check (NATIVE-11):
+`fib` takes about three times as long as C.
+
 ## PIR0.6f, 2026-12-24 (large values in memory)
 
 Linux x86-64, 2 virtual CPUs (Intel Xeon 2.60 GHz), clang 18.1.3 (pinned),
@@ -43,8 +58,8 @@ tried from 0 to 128, so run time decides. Best of 3 runs, in ms:
 Values of 17 and more scalars are clearly faster in memory, smaller ones differ
 by less than the noise in most programs.
 
-What to do next, by measured cost: 128-bit division (MLIR-3), 30 to 50 times
-slower than compiler-rt; the call-depth check (NATIVE-11), three to five times on
+What to do next, by measured cost: 128-bit division (MLIR-3, done in PIR0.6g),
+30 to 50 times slower than compiler-rt; the call-depth check (NATIVE-11), three to five times on
 `fib`; the enum layout (NATIVE-7), about 1.4 times for large enums.
 
 ## PIR0.6e, 2026-12-23

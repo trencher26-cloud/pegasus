@@ -16,6 +16,10 @@
 
 #include "pegasus_rt_unicode.h"
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h> /* _udiv128 */
+#endif
+
 static void udec(uint64_t lo, uint64_t hi, char *out) {
   char tmp[48];
   int n = 0;
@@ -174,6 +178,105 @@ void pg_rt_print_text(const unsigned char *s, uint64_t len) {
     i += n;
   }
   fputc('"', stdout);
+}
+
+/* ---- 128-bit division: PIR's u128 and i128, which LLVM would turn into
+ * compiler-rt calls that do not exist everywhere (MSVC). */
+
+static uint64_t mul_64x64(uint64_t a, uint64_t b, uint64_t *hi) {
+  uint64_t al = (uint32_t)a, ah = a >> 32, bl = (uint32_t)b, bh = b >> 32;
+  uint64_t ll = al * bl, lh = al * bh, hl = ah * bl;
+  uint64_t mid = (ll >> 32) + (uint32_t)lh + (uint32_t)hl;
+  *hi = ah * bh + (lh >> 32) + (hl >> 32) + (mid >> 32);
+  return mid << 32 | (uint32_t)ll;
+}
+
+static unsigned leading_zeros(uint64_t v) { /* v != 0 */
+  unsigned n = 0;
+  for (unsigned k = 32; k; k >>= 1)
+    if (!(v >> (64 - k))) { n += k; v <<= k; }
+  return n;
+}
+
+/* (hi:lo) / d for hi < d: schoolbook division with two 32-bit quotient digits
+ * (Knuth, TAOCP vol. 2, 4.3.1, algorithm D). */
+static uint64_t div_128by64_portable(uint64_t hi, uint64_t lo, uint64_t d, uint64_t *rem) {
+  unsigned s = leading_zeros(d);
+  uint64_t q = 0;
+  d <<= s;
+  if (s) hi = hi << s | lo >> (64 - s);
+  lo <<= s;
+  uint64_t dh = d >> 32, dl = (uint32_t)d;
+  for (int k = 0; k < 2; ++k) {
+    uint64_t next = k ? (uint32_t)lo : lo >> 32;
+    uint64_t digit = hi / dh, r = hi % dh;
+    /* The estimate is at most two too large. */
+    while (digit >> 32 || digit * dl > (r << 32 | next)) {
+      --digit;
+      r += dh;
+      if (r >> 32) break;
+    }
+    hi = (hi << 32 | next) - digit * d; /* exact modulo 2^64 */
+    q = q << 32 | digit;
+  }
+  *rem = hi >> s;
+  return q;
+}
+
+static uint64_t div_128by64(uint64_t hi, uint64_t lo, uint64_t d, uint64_t *rem) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  uint64_t q, r;
+  __asm__("divq %4" : "=a"(q), "=d"(r) : "a"(lo), "d"(hi), "r"(d) : "cc");
+  *rem = r;
+  return q;
+#elif defined(_MSC_VER) && _MSC_VER >= 1920 && defined(_M_X64)
+  return _udiv128(hi, lo, d, rem);
+#else
+  return div_128by64_portable(hi, lo, d, rem);
+#endif
+}
+
+/* out = { quotient low, high, remainder low, high } of n / d, unsigned; d is
+ * not zero. At most two hardware divisions. */
+static void udivmod128(uint64_t nl, uint64_t nh, uint64_t dl, uint64_t dh, uint64_t *out,
+                       uint64_t (*div)(uint64_t, uint64_t, uint64_t, uint64_t *)) {
+  uint64_t r;
+  if (dh == 0) {
+    out[1] = nh < dl ? 0 : nh / dl;
+    out[0] = div(nh < dl ? nh : nh % dl, nl, dl, &r);
+    out[2] = r;
+    out[3] = 0;
+    return;
+  }
+  if (nh < dh || (nh == dh && nl < dl)) {
+    out[0] = out[1] = 0;
+    out[2] = nl;
+    out[3] = nh;
+    return;
+  }
+  /* The quotient fits 64 bits. Divide n/2 by the top 64 bits of the
+   * normalized d: the estimate is exact or one too large, so start one lower
+   * and correct up (Hacker's Delight, 9-5). */
+  unsigned s = leading_zeros(dh);
+  uint64_t top = s ? dh << s | dl >> (64 - s) : dh;
+  uint64_t q = div(nh >> 1, nh << 63 | nl >> 1, top, &r) >> (63 - s);
+  if (q) --q;
+  uint64_t ph, pl = mul_64x64(q, dl, &ph);
+  ph += q * dh;
+  uint64_t rl = nl - pl, rh = nh - ph - (nl < pl);
+  if (rh > dh || (rh == dh && rl >= dl)) {
+    ++q;
+    rh = rh - dh - (rl < dl);
+    rl -= dl;
+  }
+  out[0] = q;
+  out[1] = 0;
+  out[2] = rl;
+  out[3] = rh;
+}
+
+void pg_rt_udivmod128(uint64_t nl, uint64_t nh, uint64_t dl, uint64_t dh, uint64_t *out) {
+  udivmod128(nl, nh, dl, dh, out, div_128by64);
 }
 
 /* `x ** y` on floats: the C library's pow, which the interpreter calls too.

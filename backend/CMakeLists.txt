@@ -23,4 +23,11 @@ add_library(pegasus_rt STATIC runtime/pegasus_rt.c)
 set_target_properties(pegasus_rt PROPERTIES C_STANDARD 11 MSVC_RUNTIME_LIBRARY "MultiThreaded")
 
 add_executable(abi_test tests/abi_test.cpp)
+# The runtime's 128-bit division against its definition (it includes the
+# runtime's source to reach both division primitives).
+add_executable(div128_test tests/div128_test.c)
+set_target_properties(div128_test PROPERTIES C_STANDARD 11)
+if(UNIX)
+  target_link_libraries(div128_test PRIVATE m)
+endif()
 target_link_libraries(abi_test PRIVATE pegasus_backend)
