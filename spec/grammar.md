@@ -519,7 +519,7 @@ Every place where the grammar alone admits two readings is listed here with a si
 | Rule | Situation | Resolution | Cost |
 | --- | --- | --- | --- |
 | A | `{` after a path in a condition: `if p == Point {` | In `expr_ns` positions (`if`, `while`, `match` scrutinee, `for` iterable, `requires`, `ensures`, refinement `where`), `{` after a path starts the block, never a struct literal. Write `if p == (Point { x: 0 })`. | 1 token |
-| B | `<` after an identifier in an expression: `f<T>(x)` vs `a < b` | Scan ahead without consuming. If the tokens form a well-formed `generic_args` (bracket-matched, splitting `>>` as in 2.6, using only tokens that can occur in types) **and** the token after the closing `>` is `(`, `.`, or `{` (the last only outside `expr_ns`, then a struct literal follows), it is a generic argument list. Otherwise `<` is a comparison. The scan stops at the first token that cannot occur in a type and never exceeds 256 tokens (beyond that: syntax error with a hint). The same rule applies after `.name`. | Bounded scan (at most 256 tokens) |
+| B | `<` after an identifier in an expression: `f<T>(x)` vs `a < b` | Scan ahead without consuming. If the tokens form a well-formed `generic_args` (bracket-matched, splitting `>>` as in 2.6, using only tokens that can occur in types) **and** the token after the closing `>` is `(`, `.`, or `{` (the last only outside `expr_ns`, then a struct literal follows), it is a generic argument list. Otherwise `<` is a comparison. The scan stops at the first token that cannot occur in a type, or at a `{` that cannot be a constant argument (below), and never exceeds 256 tokens, a bracketed group counting as one (beyond that: syntax error P009). The same rule applies after `.name`. | Bounded scan (at most 256 tokens) |
 | C | `(` at expression start: closure parameters vs parenthesized or tuple expression | The lexer builds a **bracket-match table** in the same single pass that produces tokens: a stack pairs every `(`, `[` and `{` with its closer, recording each opener's matching index. At a `(` in expression position the parser looks at the token after `match[i]`: if it is `=>`, the group is `closure_params`; otherwise it is an expression. The decision is O(1), so the total cost stays linear however deeply groups nest. An unmatched `(` has no entry, is treated as an expression, and is reported by recovery. A single `name` followed by `=>` is a closure (1 token). | O(1) lookup after O(n) preprocessing |
 | D | `await e?` | `?` applies to the awaited result (6.3). | Grammar |
 | E | `impl X for Y` vs `impl Y` | Parse a type; if `for` follows, the type must be a `path_type` and becomes the trait. | 1 token |
@@ -527,6 +527,17 @@ Every place where the grammar alone admits two readings is listed here with a si
 | G | Identifier vs unit in generic arguments (`f64<m>`) | A lone identifier is a type node; an identifier followed by `*`, `/` or `**` starts a unit expression (4.4). The resolver decides what a lone name denotes. | 1 token |
 | H | `region` as a keyword vs a name | Keyword only at statement start when followed by a `name` and `{`; otherwise an identifier. The same pattern applies to all contextual keywords (2.3). | 2 tokens |
 | I | Leading `-` or `+` on a new line | A new statement (section 3): `+b` and `-b` are valid unary expressions. The compiler warns that the statement's value is unused. | Newline filter |
+
+### Braces and long groups in rule B
+
+In a generic argument list a `{` occurs only as the first token of a `const_arg`, and that argument ends at its `}` (4.4). So the scan of rule B decides **comparison** at once when it meets
+
+- a `{` that does not come directly after `<` or `,`: in `while n < 6 { ... }`, `6 {` cannot continue an argument, so `{` opens the loop's body;
+- a `{ ... }` group that is not followed by `,` or a token beginning with `>`.
+
+Neither depends on what is inside the braces. The scan steps over a `( )`, `[ ]` or `{ }` group with one lookup in the bracket-match table (rule C), so a group counts as one of the 256 tokens however long it is. The limit bounds the work of the scan, not the size of a program: no comparison becomes an error because the block, call or parenthesis after it is long.
+
+A generic call in a condition is unaffected: in `while id<u32>(n) < 6 { ... }` the first `<` opens a generic argument list and the second is a comparison.
 
 ### The residual case for rule B
 
@@ -668,3 +679,4 @@ Found while implementing the parser against the corpus.
 
 33. Rule 2a, dormant newlines: a `NEWLINE` after a line-ending `>`, `>>` or `*` is decided by the parser, kept after a generic closer or `use` glob and dropped after an operator. Before this, `type A = Vec<u8>` followed by another item, or two struct fields whose first type ended in `>`, ran together (3, 7 rule B). The filter's state machine is unchanged.
 34. Nesting limit of 128 levels, diagnostic P018 (8).
+35. Rule B decides at the first `{` that cannot be a constant argument, and counts a bracketed group as one token (7). Before this, `while n < 6 { ... }` was a syntax error (P009) when the body had more than about 256 tokens, as was any comparison with a long bracketed group after it. No program that was accepted changes its meaning.

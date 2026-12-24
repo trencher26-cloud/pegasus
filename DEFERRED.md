@@ -14,7 +14,7 @@ decision by the project owner.
 | S3 | `spec/pegasus.ebnf` header says v0.1.1; the grammar is v0.1.2-draft. | Documentation fix, no grammar change. |
 | N2 | An unclosed `{` swallows later items; whether a line-start item starter should end an unclosed brace is unspecified. Test `unclosed_brace_consumes_the_rest_of_the_file_by_design` records current behaviour. | Spec decision pending. |
 | D7 | P010 related-opener wording for nested mismatches; small EOF cascade. | Spec-level review pending. |
-| S4 | Rule B counts a balanced `{…}` group as one generic-argument atom, so `while i < 5 {` followed by a body longer than 256 tokens is P009 (`syntax`, no hint): the scan reads `5 { body }` as candidate generic arguments and hits the limit. Repro: a `while i < 5 {` loop with 70 statements `a = a +% k`. The spec text ("tokens that can occur in types", 256-token limit) permits this reading. Proposal: a `const_arg` block may only start an argument (after `<` or `,`), so the scan stops at `INT {` — a parser change that needs a spec decision. Workaround: parenthesize the condition (`while (i < 5) {`). Found by the native differential generator (PIR0.4). | Spec decision pending. Parser unchanged. |
+| S4 | A comparison before a long block, call or parenthesis (`while n < 6 {` with more than 256 tokens in the body) was P009: rule B scanned the group as a candidate generic argument. | Closed: grammar v0.1.2 item 35. A `{` can only start a generic argument, and a group counts as one token of the limit. |
 | PC-1 | Grammar §9 conformance targets unmet: ≥1,000 positive / ≥500 negative programs (have 128/52); ≥10 ambiguity cases per rule A–I (have 25 total); a second parser generated from the EBNF; round-trip, incremental-reparse and 24 h fuzzing suites. | Open. |
 | PC-2 | Independent AST oracle with hand-reviewed expected trees; production-by-production audit (59 coverage entries below target). | Open. |
 | PC-3 | Gate 1: green Linux and Windows CI on Rust 1.97.1 (needs a GitHub push). Gate 2: independent review and `goldens.py freeze` of the 8 golden groups. | Owner actions. |
@@ -66,12 +66,6 @@ decision by the project owner.
 | PURM-8 | `match`/`if let` on a non-Copy scrutinee whose patterns bind a non-Copy part consumes the whole scrutinee (even on the non-matching path). | [interp], conservative. |
 | PURM-9 | A borrowed result is tied to every borrowed argument (conservative): `fn f(a: R, b: R) -> in R = a` called as `f(x, temp)` cannot be forwarded from another borrowed-return function. Per-parameter inference needs borrow contracts. | Open (PURM phase 2). |
 | PURM-10 | Overlap of a borrowed result with a later write of its source is impossible in v0.1 because non-Copy borrowed results cannot be stored (O002); storing borrows needs region-scoped borrows. | By design for v0.1. |
-
-## Grammar (found by testing)
-
-| ID | Issue | Status |
-|---|---|---|
-| GRAMMAR-B | `while n < 6 { … }` is a syntax error (P009) when the body is longer than about 256 tokens: rule B's scan (spec/grammar.md §7) takes `6 { … }` for possible generic arguments and gives up at its limit. The same holds for `n < m`. `(n < 6)` works. | Needs a decision, as it touches the grammar. Proposal: in a condition, a `{` directly after an argument ends the scan with "comparison"; no generic argument has that form. |
 
 ## Native backend v0.1 (spec/native.md)
 

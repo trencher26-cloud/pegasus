@@ -1,0 +1,9 @@
+//@ id: S-025
+//@ tags: rule.B, expr.ns, expr.if
+//@ expect: accept
+//@ stmts: 1
+//@ note: `b {` is no generic argument, so `b { c } > (d)` is no generic call: the block belongs to the if expression, which is the left operand of `>`
+
+fn t() {
+    if a < b { c } > (d)
+}

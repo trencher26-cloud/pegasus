@@ -4,4 +4,4 @@
 status          = "candidate-unreviewed"
 generator       = "pegasus-lexer 0.0.1 (hand-written Rust)"
 grammar_version = "0.1.1-draft"
-cases           = 180
+cases           = 188

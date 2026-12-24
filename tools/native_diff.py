@@ -590,8 +590,8 @@ class Gen:
 
     def cond(self, vars_, d=0):
         op = self.r.choice(["<", "<=", ">", ">=", "==", "!="])
-        # Parenthesized: after `ident <`, rule B's bounded scan may read a
-        # comparison followed by a block as generic arguments (DEFERRED P-9).
+        # In parentheses, so that it can also be an operand. (`while n < 6 {`
+        # without them is in `branch_program`.)
         return f"({self.expr(vars_, d + 1)} {op} {self.expr(vars_, d + 1)})"
 
     def block(self, vars_, arrs, depth, indent):
@@ -771,7 +771,7 @@ def branch_program(r):
 
     calls = "".join(f"    out = out *% 31 +% k{k}({lit(x, t)})\n" for k, x in probes)
     body = "\n        ".join(stmt() for _ in range(r.randint(1, 3)))
-    n = 6  # written `(n < 6)`: DEFERRED GRAMMAR-B
+    n = 6
     data = [r.randint(0, 100 if w > 8 else 12) for _ in range(n)]
     if r.random() < 0.6:  # one value at an edge, on either side of it
         c = r.choice(factors)
@@ -788,7 +788,7 @@ def branch_program(r):
         data = [r.randint(0, 9) for _ in range(n)]
         data[r.randrange(n)] = edge
     return ("".join(fs) + f"fn run(xs: [{t}; {n}], y: {t}) -> ({t}, u32) {{\n    var acc: {t} = {r.randint(0, 40)}\n"
-            f"    var hits: u32 = 0\n    var n: usize = 0\n    while (n < {n}) {{\n        var x = xs[n]\n        {body}\n"
+            f"    var hits: u32 = 0\n    var n: usize = 0\n    while n < {n} {{\n        var x = xs[n]\n        {body}\n"
             f"        n += 1\n    }}\n    (acc, hits)\n}}\n"
             f"fn main() -> ({t}, ({t}, u32), ({t}, u32)) {{\n    var out: {t} = 1\n{calls}"
             f"    let a = run([1, 2, 3, 4, 5, 6], 1)\n    let b = run([{', '.join(lit(x, t) for x in data)}], {r.randint(0, 9)})\n    (out, a, b)\n}}\n")

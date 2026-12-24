@@ -46,7 +46,7 @@ PEGASUS_NATIVE=build/backend/pegasus-native PEGASUS_RT=build/backend/libpegasus_
 | `toolchain.lock` | Pinned Rust and LLVM/MLIR (llvmorg-18.1.3, `c13b7485b879`); provisioned by `tools/provision_llvm.py`, enforced by `tools/check_toolchain.py` | |
 | `tests/native` | Native corpus: programs compared against the interpreter | |
 | `compiler/corpus` | `pgcorpus`: runs the grammar corpus against the lexer and parser; writes candidate goldens | |
-| `tests/grammar` | Grammar conformance corpus v0.1.6: 180 cases, diagnostics catalogue, coverage matrix | Seed (see its README) |
+| `tests/grammar` | Grammar conformance corpus v0.1.7: 188 cases, diagnostics catalogue, coverage matrix | Seed (see its README) |
 | `tests/sema` | Semantic corpus: accept/reject cases with `// error: CODE` annotations, multi-file packages | |
 | `tests/run` | Execution corpus: programs with expected results or traps | |
 | `spec/pir.md` | PIR v0.1 specification | Implemented by `compiler/pir` |

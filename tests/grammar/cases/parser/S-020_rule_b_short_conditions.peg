@@ -1,0 +1,14 @@
+//@ id: S-020
+//@ tags: rule.B, expr.ns, expr.if, stmt.while
+//@ expect: accept
+//@ stmts: 6
+//@ note: comparisons in conditions with short bodies
+
+fn t(n: u32, m: u32) {
+    var a: u32 = 0
+    while n < 6 { a = 1 }
+    while n < m { a = 1 }
+    if n < 6 { a = 1 }
+    if n < m { a = 1 } else { a = 2 }
+    match n < m { true => {}, false => {} }
+}

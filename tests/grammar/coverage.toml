@@ -1,4 +1,4 @@
-# Grammar production -> conformance case matrix (corpus v0.1.6, grammar v0.1.2-draft).
+# Grammar production -> conformance case matrix (corpus v0.1.7, grammar v0.1.2-draft).
 #
 # [lexical] and [syntax] must hold exactly the productions of spec/pegasus.ebnf:
 # `python3 tools/corpus.py coverage` fails on any production missing here, any
@@ -206,7 +206,7 @@ nesting_limit    = ["S-006", "S-007", "S-008"]
 
 [rules]             # grammar section 7
 A = ["A-001", "A-002", "A-003", "A-004"]
-B = ["A-005", "A-006", "A-007", "A-008", "A-009", "A-010", "A-011", "A-012", "R-006", "S-005", "S-009", "S-010", "S-011"]
+B = ["A-005", "A-006", "A-007", "A-008", "A-009", "A-010", "A-011", "A-012", "R-006", "S-005", "S-009", "S-010", "S-011", "S-018", "S-019", "S-020", "S-021", "S-022", "S-023", "S-024", "S-025"]
 C = ["A-013", "A-014", "A-015", "A-016", "A-017"]
 D = ["E-012", "A-023", "A-024"]
 E = ["A-018", "I-004", "S-014"]
