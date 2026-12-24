@@ -55,6 +55,7 @@ ALLOWED = {
     "div128": {"match"},
     "depth": {"match"},
     "branches": {"match"},
+    "equality": {"match"},
     "prints": {"match"},
     "conversions": {"match"},
     "calls": {"match"},
@@ -707,6 +708,125 @@ class Gen:
         return "\n".join(src)
 
 
+def eq_program(r):
+    """`==` and `!=` on random nested types: structs, enums, tuples, arrays,
+    `Option`, a generic struct, and types with an `eq` of their own that prints
+    when it runs. Returns the program and its output: this generator compares
+    the values itself, part by part in declaration order, up to the first
+    difference (spec/semantics.md §4.9)."""
+    decls, out = [], []
+
+    # A type is (source, random value, value near another, literal, equal).
+    def base():
+        c = r.randrange(5)
+        if c == 0:
+            return "i64", lambda: r.randint(-3, 3), str
+        if c == 1:
+            return "bool", lambda: r.random() < 0.5, lambda v: "true" if v else "false"
+        if c == 2:
+            return "str", lambda: r.choice(["", "a", "ab", "é"]), lambda v: f'"{v}"'
+        if c == 3:
+            return "char", lambda: r.choice("xyé"), lambda v: f"'{v}'"
+        nan = float("nan")
+        return "f64", lambda: r.choice([0.0, -0.0, 1.5, nan]), lambda v: "(0.0 / 0.0)" if v != v else f"({v!r})"
+
+    def simple():
+        n, new, lit = base()
+        return n, new, lambda v: new(), lit, lambda a, b: a == b
+
+    def fields(ts):
+        """The parts `ts` side by side: values are lists."""
+        def near(v):
+            v = list(v)
+            if v:
+                k = r.randrange(len(v))
+                v[k] = ts[k][2](v[k])
+            return v
+        return (lambda: [t[1]() for t in ts], near,
+                lambda a, b: all(t[4](x, y) for t, x, y in zip(ts, a, b)))
+
+    def custom():
+        k = len(decls)
+        m = r.randint(2, 3)
+        decls.append(f"struct C{k} {{\n    id: i64\n    junk: i64\n}}\nimpl Eq for C{k} {{\n    fn eq(self, other: Self) -> bool {{\n"
+                     f"        io.print({k})\n        io.print(self.id)\n        self.id % {m} == other.id % {m}\n    }}\n}}\n")
+
+        def eq(a, b):
+            out.extend([str(k), str(a[0])])
+            return a[0] % m == b[0] % m
+        new = lambda: (r.randint(0, 5), r.randint(0, 9))
+        return f"C{k}", new, lambda v: new(), lambda v: f"C{k} {{ id: {v[0]}, junk: {v[1]} }}", eq
+
+    def typ(d):
+        c = r.randrange(9) if d < 3 else r.randrange(2) * 8
+        if c == 0:
+            return simple()
+        if c == 8:
+            return custom()
+        if c == 1:
+            t = typ(d + 1)
+            n = r.randint(0, 3)
+            new, near, eq = fields([t] * n)
+            return f"[{t[0]}; {n}]", new, near, lambda v: f"[{', '.join(map(t[3], v))}]", eq
+        if c == 2:
+            ts = [typ(d + 1) for _ in range(r.randint(2, 3))]
+            new, near, eq = fields(ts)
+            return f"({', '.join(t[0] for t in ts)})", new, near, lambda v: f"({', '.join(t[3](x) for t, x in zip(ts, v))})", eq
+        if c == 3:
+            t = typ(d + 1)
+            new = lambda: None if r.random() < 0.3 else [t[1]()]
+            return (f"Option<{t[0]}>", new, lambda v: new() if v is None or r.random() < 0.3 else [t[2](v[0])],
+                    lambda v: f"none<{t[0]}>()" if v is None else f"Some({t[3](v[0])})",
+                    lambda a, b: a is None and b is None if a is None or b is None else t[4](a[0], b[0]))
+        if c == 4:
+            t = typ(d + 1)
+            new, near, eq = fields([t, simple_int])
+            return f"G<{t[0]}>", new, near, lambda v: f"G {{ v: {t[3](v[0])}, n: {v[1]} }}", eq
+        if c in (5, 6):
+            ts = [typ(d + 1) for _ in range(r.randint(0, 4))]
+            k = len(decls)
+            decls.append(f"struct S{k} {{\n" + "".join(f"    f{i}: {t[0]}\n" for i, t in enumerate(ts)) + f"}}\nimpl Eq for S{k} {{}}\n")
+            new, near, eq = fields(ts)
+            return (f"S{k}", new, near,
+                    lambda v: f"S{k} {{ {', '.join(f'f{i}: {t[3](x)}' for i, (t, x) in enumerate(zip(ts, v)))} }}", eq)
+        vs = [[typ(d + 1) for _ in range(r.randint(0, 2))] for _ in range(r.randint(1, 4))]
+        named = [r.random() < 0.4 for _ in vs]
+        k = len(decls)
+        decls.append(f"enum E{k} {{\n" + "".join(
+            f"    V{i}" + ("" if not ts else f" {{ {', '.join(f'f{j}: {t[0]}' for j, t in enumerate(ts))} }}" if named[i] else
+                          f"({', '.join(t[0] for t in ts)})") + ",\n" for i, ts in enumerate(vs)) + f"}}\nimpl Eq for E{k} {{}}\n")
+        parts = [fields(ts) for ts in vs]
+
+        def new():
+            i = r.randrange(len(vs))
+            return i, parts[i][0]()
+
+        def lit(v):
+            i, xs = v
+            ls = [t[3](x) for t, x in zip(vs[i], xs)]
+            return f"E{k}.V{i}" + ("" if not ls else f" {{ {', '.join(f'f{j}: {x}' for j, x in enumerate(ls))} }}" if named[i] else f"({', '.join(ls)})")
+        return (f"E{k}", new, lambda v: new() if r.random() < 0.3 else (v[0], parts[v[0]][1](v[1])), lit,
+                lambda a, b: a[0] == b[0] and parts[a[0]][2](a[1], b[1]))
+
+    simple_int = ("i64", lambda: r.randint(0, 2), lambda v: r.randint(0, 2), str, lambda a, b: a == b)
+    body = ""
+    for k in range(3):
+        t = typ(0)
+        a = t[1]()
+        b = a if r.random() < 0.35 else t[2](a) if r.random() < 0.8 else t[1]()
+        body += f"    let a{k}: {t[0]} = {t[3](a)}\n    let b{k}: {t[0]} = {t[3](b)}\n"
+        for src, x, y, flip in ((f"a{k} == b{k}", a, b, False), (f"a{k} != b{k}", a, b, True), (f"b{k} == a{k}", b, a, False),
+                                (f"a{k} == a{k}", a, a, False), (f"same(a{k}, b{k})", a, b, False), (f"has([b{k}], a{k})", b, a, False)):  # moves b
+            body += f"    io.print({src})\n"
+            v = t[4](x, y) != flip
+            out.append("true" if v else "false")
+    src = ("use std.io\nstruct G<T> {\n    v: T\n    n: i64\n}\nimpl<T: Eq> Eq for G<T> {}\n" + "".join(decls) +
+           "fn none<T>() -> Option<T> = None\nfn same<T: Eq>(a: T, b: T) -> bool = a.eq(b)\n"
+           "fn has<T: Eq, const N: usize>(xs: [T; N], x: T) -> bool {\n    for i in 0..xs.len { if xs[i] == x { return true } }\n    false\n}\n"
+           f"fn main() {{\n{body}}}\n")
+    return src, "\n".join(out)
+
+
 def print_program(r):
     """Prints on the way through calls, operands, short circuits, branches,
     loops, `match` and closures, sometimes ended by a trap. Returns the program
@@ -1150,6 +1270,7 @@ def main():
     ap.add_argument("--div128", type=int, default=0)
     ap.add_argument("--depth", type=int, default=0)
     ap.add_argument("--branches", type=int, default=0)
+    ap.add_argument("--equality", type=int, default=0)
     ap.add_argument("--prints", type=int, default=0)
     ap.add_argument("--conversions", type=int, default=0)
     ap.add_argument("--calls", type=int, default=0)
@@ -1223,6 +1344,12 @@ def main():
         open(p, "w", encoding="utf-8").write(src)
         st, d = run.compare(p)
         tally("branches", st, d, f"br{k}", src)
+    for k in range(a.equality):
+        src, want = eq_program(r)
+        p = os.path.join(work, f"eq{k}.peg")
+        open(p, "w", encoding="utf-8").write(src)
+        st, d = run.compare(p, want)
+        tally("equality", st, d, f"eq{k}", src)
     for k in range(a.prints):
         src, want = print_program(r)
         p = os.path.join(work, f"print{k}.peg")

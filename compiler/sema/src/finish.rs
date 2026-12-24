@@ -54,6 +54,14 @@ impl<'s, 'a> Cx<'s, 'a> {
             if a.has_error() || b.has_error() {
                 continue;
             }
+            if d.kind == OpCheck::Eq {
+                let bounds = self.bounds.clone();
+                if let Some(gap) = self.s.eq_gap(&bounds, &a) {
+                    let why = self.s.eq_advice(&gap);
+                    self.err("T003", d.span, format!("`{}`: {why}", d.op));
+                }
+                continue;
+            }
             if let Some(msg) = op_problem(d.kind, &d.op, &a, &b) {
                 let code = if d.kind == OpCheck::Not {
                     "T092"
@@ -147,7 +155,7 @@ fn op_problem(kind: OpCheck, op: &str, a: &Ty, b: &Ty) -> Option<String> {
                 false
             }
         }
-        OpCheck::Eq => equatable(a),
+        OpCheck::Eq => true, // checked through the trait
         OpCheck::Ord => int(a) || float(a) || matches!(a, Ty::Char | Ty::Str),
         OpCheck::Neg => matches!(a, Ty::Int(i) if i.signed()) || float(a),
         OpCheck::Plus => int(a) || float(a),
@@ -160,20 +168,11 @@ fn op_problem(kind: OpCheck, op: &str, a: &Ty, b: &Ty) -> Option<String> {
     Some(match kind {
         OpCheck::Neg if uint(a) => "cannot negate a value of unsigned type `{a}`".into(),
         OpCheck::Not if int(a) => "`!` is logical NOT and needs `bool`, found `{a}` (use `~` for bitwise NOT)".into(),
-        OpCheck::Eq | OpCheck::Ord if matches!(a, Ty::Adt(..)) => format!(
+        OpCheck::Ord if matches!(a, Ty::Adt(..)) => format!(
             "operator `{op}` is not defined for `{{a}}` (comparison traits come with the standard library)"
         ),
         _ => format!("operator `{op}` cannot be applied to `{{a}}`"),
     })
-}
-
-fn equatable(t: &Ty) -> bool {
-    match t {
-        Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str => true,
-        Ty::Tuple(v) => v.iter().all(equatable),
-        Ty::Array(e, _) => equatable(e),
-        _ => false,
-    }
 }
 
 fn zonk_ty(tab: &InferTable, t: &mut Ty, un: &mut Option<Span>, span: Span) {

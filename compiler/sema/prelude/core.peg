@@ -26,3 +26,13 @@ pub trait Copy {}
 
 impl<T: Copy> Copy for Option<T> {}
 impl<T: Copy, E: Copy> Copy for Result<T, E> {}
+
+/// Equality: what `==` and `!=` mean for a type (spec/semantics.md §4.9). An
+/// empty impl compares every field, in order; an impl with its own `eq` decides
+/// for itself. `!=` is always the opposite of `==`.
+pub trait Eq {
+    fn eq(self, other: Self) -> bool = self == other
+}
+
+impl<T: Eq> Eq for Option<T> {}
+impl<T: Eq, E: Eq> Eq for Result<T, E> {}

@@ -26,6 +26,8 @@ pub struct Lowerer<'s, 'a> {
     pub m: Module,
     funcs: HashMap<(DefId, Vec<Ty>), FuncId>,
     consts: HashMap<DefId, FuncId>,
+    eqs: HashMap<Ty, FuncId>,
+    custom_eq: HashMap<Ty, bool>,
     structs: HashMap<(DefId, Vec<Ty>), StructId>,
     enums: HashMap<(DefId, Vec<Ty>), EnumId>,
     queue: Vec<Job>,
@@ -54,6 +56,8 @@ pub enum PMode {
 enum Job {
     Fn(FuncId, DefId, Vec<Ty>),
     Const(FuncId, DefId),
+    /// The equality of a type in which some part has an `eq` of its own.
+    Eq(FuncId, Ty),
 }
 
 /// Lower every non-generic function of the user package (and, on demand,
@@ -65,6 +69,8 @@ pub fn lower_package(s: &mut Sema) -> (Module, HashMap<DefId, FuncId>, Vec<Lower
         m: Module::default(),
         funcs: HashMap::new(),
         consts: HashMap::new(),
+        eqs: HashMap::new(),
+        custom_eq: HashMap::new(),
         structs: HashMap::new(),
         enums: HashMap::new(),
         queue: Vec::new(),
@@ -92,6 +98,7 @@ pub fn lower_package(s: &mut Sema) -> (Module, HashMap<DefId, FuncId>, Vec<Lower
         match job {
             Job::Fn(fid, d, args) => l.lower_fn(fid, d, &args),
             Job::Const(fid, d) => l.lower_const(fid, d),
+            Job::Eq(fid, t) => l.lower_eq(fid, t),
         }
     }
     l.consts_do_not_print();
@@ -264,6 +271,85 @@ impl<'s, 'a> Lowerer<'s, 'a> {
             };
         }
         (d, args.to_vec())
+    }
+
+    /// The `eq` that an impl for this struct or enum defines itself.
+    fn own_eq(&mut self, t: &Ty) -> Option<(DefId, Vec<Ty>)> {
+        let m = self.s.eq_method;
+        let r =
+            matches!(t, Ty::Adt(..)).then(|| self.resolve_method(m, std::slice::from_ref(t)))?;
+        (r.0 != m).then_some(r)
+    }
+
+    /// Does comparing two values of type `t` call an `eq` a program wrote? If
+    /// not, PIR's structural `cmp.eq` is the same comparison.
+    fn has_custom_eq(&mut self, t: &Ty) -> bool {
+        if let Some(&c) = self.custom_eq.get(t) {
+            return c;
+        }
+        let c = match t {
+            Ty::Tuple(v) => v.iter().any(|x| self.has_custom_eq(x)),
+            Ty::Array(e, _) => self.has_custom_eq(e),
+            Ty::Adt(d, args) => {
+                self.own_eq(t).is_some()
+                    || self
+                        .s
+                        .parts(*d, args)
+                        .iter()
+                        .any(|(_, x)| self.has_custom_eq(x))
+            }
+            _ => false,
+        };
+        self.custom_eq.insert(t.clone(), c);
+        c
+    }
+
+    /// `fn(&T, &T) -> bool`: compares part by part, in declaration order, and
+    /// stops at the first difference.
+    fn eq_fn(&mut self, t: &Ty) -> FuncId {
+        if let Some(&f) = self.eqs.get(t) {
+            return f;
+        }
+        let r = Type::Ref {
+            mutable: false,
+            ty: Box::new(self.ty(t)),
+        };
+        let fid = self.m.funcs.len() as FuncId;
+        let name = format!("eq<{}>", self.s.ty_str(t));
+        self.m.funcs.push(Func {
+            name,
+            kind: FuncKind::Defined,
+            params: vec![r.clone(), r],
+            ret: Type::Bool,
+            slots: vec![],
+            slot_names: vec![],
+            values: vec![],
+            blocks: vec![],
+        });
+        self.eqs.insert(t.clone(), fid);
+        self.queue.push(Job::Eq(fid, t.clone()));
+        fid
+    }
+
+    fn lower_eq(&mut self, fid: FuncId, t: Ty) {
+        let body = hir::Body {
+            def: 0,
+            locals: vec![],
+            params: vec![],
+            requires: vec![],
+            ensures: vec![],
+            result_local: None,
+            value: hir::Expr::error((0, 0)),
+        };
+        let params = self.m.funcs[fid as usize].params.clone();
+        let mut fx = Fx::new(self, 0, (vec![], vec![]), &body, params, Type::Bool);
+        fx.eq_parts(&t);
+        let f = fx.finish();
+        let slot = &mut self.m.funcs[fid as usize];
+        slot.slots = f.slots;
+        slot.slot_names = f.slot_names;
+        slot.values = f.values;
+        slot.blocks = f.blocks;
     }
 
     pub fn func(&mut self, d: DefId, args: Vec<Ty>) -> FuncId {
@@ -1179,6 +1265,9 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
             return self.expr_ref(e);
         }
         let v = self.expr(e)?;
+        if !mutable {
+            return Some(self.spill(v));
+        }
         self.slots.push(ty);
         self.slot_names.push(String::new());
         let slot = (self.slots.len() - 1) as SlotId;
@@ -1527,6 +1616,193 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
             }
             _ => self.konst(Const::Int(0, IntTy::I32)),
         }
+    }
+
+    /// A shared reference to a new slot that holds `v`.
+    fn spill(&mut self, v: ValueId) -> ValueId {
+        let ty = self.values[v as usize].clone();
+        self.slots.push(ty.clone());
+        self.slot_names.push(String::new());
+        let slot = (self.slots.len() - 1) as SlotId;
+        self.emit(
+            InstKind::Store {
+                slot,
+                path: vec![],
+                v,
+            },
+            None,
+        );
+        self.val(
+            InstKind::Borrow {
+                slot,
+                path: vec![],
+                mutable: false,
+            },
+            Type::Ref {
+                mutable: false,
+                ty: Box::new(ty),
+            },
+        )
+    }
+
+    /// Are two values of type `t` equal?
+    fn eq_vals(&mut self, a: ValueId, b: ValueId, t: &Ty) -> ValueId {
+        if self.l.has_custom_eq(t) {
+            let (a, b) = (self.spill(a), self.spill(b));
+            return self.eq_refs(a, b, t);
+        }
+        let op = CmpOp::Eq;
+        self.val(InstKind::Cmp { op, a, b }, Type::Bool)
+    }
+
+    /// Are the values behind two references to type `t` equal?
+    fn eq_refs(&mut self, a: ValueId, b: ValueId, t: &Ty) -> ValueId {
+        let ty = self.l.ty(t);
+        if !self.l.has_custom_eq(t) {
+            let [a, b] =
+                [a, b].map(|r| self.val(InstKind::LoadRef { r, path: vec![] }, ty.clone()));
+            let op = CmpOp::Eq;
+            return self.val(InstKind::Cmp { op, a, b }, Type::Bool);
+        }
+        let Some((d, args)) = self.l.own_eq(t) else {
+            let f = self.l.eq_fn(t);
+            let args = vec![a, b];
+            return self.val(InstKind::Call { f, args }, Type::Bool);
+        };
+        let f = self.l.func(d, args);
+        let modes = self.l.modes[&f].clone();
+        let args = [a, b]
+            .into_iter()
+            .zip(modes)
+            .map(|(r, m)| match m {
+                PMode::Value => self.val(InstKind::LoadRef { r, path: vec![] }, ty.clone()),
+                _ => r,
+            })
+            .collect();
+        self.val(InstKind::Call { f, args }, Type::Bool)
+    }
+
+    /// The body of `eq_fn` for `t`: compare the two parameters part by part.
+    fn eq_parts(&mut self, t: &Ty) {
+        let (a, b) = (self.entry_params[0], self.entry_params[1]);
+        let (differ, _) = self.new_block(&[]);
+        let field = |s: &mut Self, r: ValueId, p: Proj, t: &Ty| {
+            let ty = Box::new(s.l.ty(t));
+            let mutable = false;
+            let path = vec![p];
+            s.val(
+                InstKind::BorrowRef { r, path, mutable },
+                Type::Ref { mutable, ty },
+            )
+        };
+        let parts: Vec<Ty> = match t {
+            Ty::Tuple(v) => v.clone(),
+            Ty::Adt(d, args) if self.l.s.def(*d).kind == DefKind::Struct => {
+                self.l.s.parts(*d, args).into_iter().map(|p| p.1).collect()
+            }
+            Ty::Array(e, _) => {
+                let Type::Array(_, n) = self.l.ty(t) else {
+                    unreachable!()
+                };
+                let size = Type::Int(IntTy::Usize);
+                let [zero, one, n] =
+                    [0, 1, n as u128].map(|k| self.konst(Const::Int(k, IntTy::Usize)));
+                let (head, i) = self.new_block(std::slice::from_ref(&size));
+                let (body, _) = self.new_block(&[]);
+                let (next, _) = self.new_block(&[]);
+                let (same, _) = self.new_block(&[]);
+                self.term(Term::Br(head, vec![zero]));
+                self.switch_to(head);
+                let c = self.val(
+                    InstKind::Cmp {
+                        op: CmpOp::Lt,
+                        a: i[0],
+                        b: n,
+                    },
+                    Type::Bool,
+                );
+                let (t, f) = ((body, vec![]), (same, vec![]));
+                self.term(Term::CondBr { c, t, f });
+                self.switch_to(body);
+                let x = field(self, a, Proj::Index(i[0]), e);
+                let y = field(self, b, Proj::Index(i[0]), e);
+                let c = self.eq_refs(x, y, e);
+                let (t, f) = ((next, vec![]), (differ, vec![]));
+                self.term(Term::CondBr { c, t, f });
+                self.switch_to(next);
+                let i = self.binop("+%", i[0], one, size);
+                self.term(Term::Br(head, vec![i]));
+                self.switch_to(same);
+                vec![]
+            }
+            Ty::Adt(d, args) => {
+                self.eq_variants(*d, args, a, b, differ);
+                vec![]
+            }
+            _ => unreachable!("only compound types contain an `eq` of their own"),
+        };
+        for (i, t) in parts.iter().enumerate() {
+            let x = field(self, a, Proj::Field(i as u32), t);
+            let y = field(self, b, Proj::Field(i as u32), t);
+            let c = self.eq_refs(x, y, t);
+            self.guard(c, differ);
+        }
+        for (block, v) in [(None, true), (Some(differ), false)] {
+            if let Some(b) = block {
+                self.switch_to(b);
+            }
+            let v = self.konst(Const::Bool(v));
+            self.term(Term::Ret(v));
+        }
+    }
+
+    /// Enums: the variants first, then the fields of the one both have.
+    fn eq_variants(&mut self, d: DefId, args: &[Ty], a: ValueId, b: ValueId, differ: BlockId) {
+        let ety = self.l.ty(&Ty::Adt(d, args.to_vec()));
+        let [a, b] = [a, b].map(|r| self.val(InstKind::LoadRef { r, path: vec![] }, ety.clone()));
+        let u32t = Type::Int(IntTy::U32);
+        let [ta, tb] = [a, b].map(|v| self.val(InstKind::Tag { v }, u32t.clone()));
+        let op = CmpOp::Eq;
+        let c = self.val(InstKind::Cmp { op, a: ta, b: tb }, Type::Bool);
+        self.guard(c, differ);
+        let adt = self.l.s.adt(d);
+        let AdtKind::Enum(vs) = &adt.kind else {
+            unreachable!()
+        };
+        let (same, _) = self.new_block(&[]);
+        let start = self.cur;
+        let mut cases = vec![];
+        for (n, (_, shape)) in vs.iter().enumerate() {
+            let fields: Vec<Ty> = match shape {
+                VariantShape::Unit => vec![],
+                VariantShape::Tuple(ts) => ts.clone(),
+                VariantShape::Struct(fs) => fs.iter().map(|f| f.ty.clone()).collect(),
+            };
+            if fields.is_empty() {
+                continue;
+            }
+            let (block, _) = self.new_block(&[]);
+            cases.push((n as u128, block));
+            self.switch_to(block);
+            for (i, t) in fields.iter().enumerate() {
+                let t = t.subst(&adt.params, args);
+                let ty = self.l.ty(&t);
+                let [x, y] = [a, b].map(|v| {
+                    let (variant, idx) = (n as u32, i as u32);
+                    self.val(InstKind::VariantField { v, variant, idx }, ty.clone())
+                });
+                let c = self.eq_vals(x, y, &t);
+                self.guard(c, differ);
+            }
+            self.term(Term::Br(same, vec![]));
+        }
+        self.switch_to(start);
+        self.term(Term::Switch {
+            v: ta,
+            cases,
+            default: same,
+        });
+        self.switch_to(same);
     }
 
     /// A checked conversion of `a` to the payload type of `opt`, an
@@ -1888,6 +2164,35 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
                 }
                 self.switch_to(join);
                 Some(ps[0])
+            }
+            HE::Binary { op, lhs, rhs }
+                if matches!(op.as_str(), "==" | "!=") && {
+                    let t = self.subst_ty(&lhs.ty);
+                    self.l.has_custom_eq(&t)
+                } =>
+            {
+                let t = self.subst_ty(&lhs.ty);
+                // An operand is its value at the moment it is evaluated: if the
+                // right one might write, the left one is copied first.
+                let (a, b) = if Self::pure(rhs) {
+                    (self.borrow_arg(lhs, false)?, self.borrow_arg(rhs, false)?)
+                } else {
+                    let a = self.expr(lhs)?;
+                    let a = self.spill(a);
+                    (a, self.borrow_arg(rhs, false)?)
+                };
+                let r = self.eq_refs(a, b, &t);
+                Some(if op == "==" {
+                    r
+                } else {
+                    self.val(
+                        InstKind::Un {
+                            op: UnOp::Not,
+                            a: r,
+                        },
+                        Type::Bool,
+                    )
+                })
             }
             HE::Binary { op, lhs, rhs } => {
                 let a = self.expr(lhs)?;
@@ -2608,14 +2913,8 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
             PatKind::Const(d) => {
                 let f = self.l.const_fn(*d);
                 let k = self.val(InstKind::Call { f, args: vec![] }, ty);
-                let c = self.val(
-                    InstKind::Cmp {
-                        op: CmpOp::Eq,
-                        a: v,
-                        b: k,
-                    },
-                    Type::Bool,
-                );
+                let t = self.subst_ty(&p.ty);
+                let c = self.eq_vals(v, k, &t);
                 self.guard(c, fail);
             }
             PatKind::Tuple(ps) | PatKind::Struct { fields: ps, .. } => {

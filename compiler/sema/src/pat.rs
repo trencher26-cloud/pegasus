@@ -50,6 +50,9 @@ impl<'s, 'a> Cx<'s, 'a> {
                             DefKind::Const => {
                                 let ct = self.s.const_ty(b.def);
                                 self.coerce(&ct, expected, span);
+                                // The value is compared with `==`.
+                                let op = crate::typeck::OpCheck::Eq;
+                                self.deferred_op(op, "match", expected, expected, span);
                                 return mk(expected.clone(), PatKind::Const(b.def));
                             }
                             _ => {}
