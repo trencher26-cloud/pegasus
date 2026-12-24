@@ -1,0 +1,81 @@
+//@ id: S-023
+//@ tags: rule.B, expr.ns, stmt.while
+//@ expect: accept
+//@ stmts: 2
+//@ note: the workaround for the former limit stays valid
+
+fn t(n: u32) {
+    var a: u32 = 0
+    while (n < 6) {
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+    }
+}

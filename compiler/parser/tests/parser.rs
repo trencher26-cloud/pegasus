@@ -543,6 +543,46 @@ fn rule_b_skips_matched_groups() {
 }
 
 #[test]
+fn rule_b_does_not_depend_on_the_length_of_what_follows() {
+    // (grammar 7) A `{` only starts a generic argument, and a group counts as
+    // one token: a comparison stays one however long the block, call or
+    // parenthesis after it is.
+    for n in [0, 1, 40, 70, 5000] {
+        let body = "        a = 1\n".repeat(n);
+        let args = vec!["1"; n + 1].join(", ");
+        for cond in [
+            "n < 6",
+            "n < m",
+            "n.x < m && n < 6",
+            "(n < 6)",
+            "id<u32>(n) < 6",
+            "n < id<u32>(6)",
+            "n < Vec<u8>.new()",
+            &format!("n < f({args})"),
+            &format!("n < [{args}][0]"),
+            &format!("n < (g({args}))"),
+        ] {
+            ok(&format!(
+                "fn t() {{\n    while {cond} {{\n{body}    }}\n}}\n"
+            ));
+            ok(&format!(
+                "fn t() {{\n    if {cond} {{\n{body}    }} else {{\n{body}    }}\n}}\n"
+            ));
+            ok(&format!("fn t() = {cond}\n"));
+        }
+    }
+    let m = ok("fn t() = f<{ N }, Vec<{ M }>>(x)\n");
+    assert_eq!(
+        fn_shape(&m, "t").as_deref(),
+        Some("(gcall f ({ N } Vec<{ M }>) x)")
+    );
+    // The limit still bounds the scan over tokens outside groups.
+    let names = vec!["b"; 200].join(", ");
+    let src = format!("fn t() = f(a < {names})\n");
+    assert_eq!(errors(&src)[0], ("P009", src.find('<').unwrap() as u32));
+}
+
+#[test]
 fn rule_b_rejects_malformed_argument_lists() {
     // An empty argument is not well-formed generic_args, so `<` is a comparison
     // and the error is where the comparison's operand is missing: at the first

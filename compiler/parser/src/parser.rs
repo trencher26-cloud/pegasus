@@ -2319,7 +2319,8 @@ impl<'a> Parser<'a> {
     /// `generic_args`: bracket groups are matched (and skipped in O(1) through
     /// the bracket-match table, so `{N > 1}` and `[u8; 4]` cannot be mistaken
     /// for a closer), only tokens that occur in types appear at the top level,
-    /// and no argument is empty. The closing `>` must be followed by `(`, `.`,
+    /// a `{` only starts an argument (`6 {` in `while n < 6 {` is no generic
+    /// argument, however long the block), and no argument is empty. The closing `>` must be followed by `(`, `.`,
     /// or, outside expr_ns, `{`.
     fn rule_b(&mut self, s: bool) -> PResult<bool> {
         #[derive(Clone, Copy)]
@@ -2370,9 +2371,15 @@ impl<'a> Parser<'a> {
                         Some(c) if c > i => {
                             // The balanced group is one generic argument atom
                             // here; the real parser validates its contents.
-                            scanned = scanned.saturating_add(c - i);
-                            if scanned > RULE_B_LIMIT {
-                                return self.err_at("P009", lt.start, 1);
+                            if text == "{" {
+                                // A constant argument: nothing precedes the
+                                // braces, and `,` or the closer follows.
+                                let next = self.toks[self.live(c + 1)];
+                                if !states.last().expect("generic argument state").at_start
+                                    || !(self.is_p(next, ",") || self.text(next).starts_with('>'))
+                                {
+                                    return Ok(false);
+                                }
                             }
                             let state = states.last_mut().expect("generic argument state");
                             state.has_arg = true;

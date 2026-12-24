@@ -1,0 +1,81 @@
+//@ id: S-019
+//@ tags: rule.B, expr.ns, stmt.while
+//@ expect: accept
+//@ stmts: 2
+//@ note: as S-018 with a name, which could begin a type
+
+fn t(n: u32, m: u32) {
+    var a: u32 = 0
+    while n < m {
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+        a = a +% 1
+    }
+}
