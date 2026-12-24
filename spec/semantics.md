@@ -78,7 +78,8 @@ contextual: write `Shape.Circle(1.0)` or `use Shape.*`.
   (`where self < N`) are U006.
 - **Traits:** methods (with optional default bodies), associated types,
   constants, supertraits. Inside a trait, `Self` is a parameter bounded by
-  the trait.
+  the trait. An impl of a trait needs an impl of each supertrait that applies
+  wherever it does itself (T068).
 - **Impls:** inherent impls only for structs and enums of the same package
   (T030); every impl parameter must appear in the self type or trait
   arguments (T032). A trait impl must provide every member without a
@@ -141,7 +142,7 @@ determined is T050. There are **no implicit conversions** (T001/T002);
 | `<< >>` | integer, unsigned integer amount | left type |
 | `**` | integer with unsigned exponent; float with integer or same float | base type |
 | `== !=` | same type, which implements `Eq` (§4.9) | bool |
-| `< > <= >=` | same type: numbers, char, str | bool |
+| `< > <= >=` | same type, which is a float or implements `Ord` (§4.10) | bool |
 | `&& \|\| !` | bool (`!` on an integer: T092, "use `~`") | bool |
 | unary `-` / `+` / `~` | signed int or float / number / integer | operand type |
 
@@ -271,6 +272,45 @@ On floats `Eq` is the IEEE comparison: NaN differs from every value, itself
 included, and `0.0 == -0.0`. So `Eq` means "what `==` says" and does not promise
 that a value equals itself; a struct with a float field inherits this.
 
+### 4.10 Ordering
+
+`<`, `>`, `<=` and `>=` need both operands to have one type that is a float or
+implements the core trait `Ord`
+
+```
+pub enum Ordering { Less, Equal, Greater }
+pub trait Ord: Eq {
+    fn cmp(self, other: Self) -> Ordering
+}
+```
+
+- **All four operators follow `cmp`.** `a < b` is "`a.cmp(b)` is `Less`", `a > b`
+  "is `Greater`", `a <= b` "is not `Greater`", `a >= b` "is not `Less`". One
+  operator makes one comparison, and the four cannot contradict each other.
+- **Built in** for integers, `char` and `str` (by code point), and for tuples and
+  arrays whose elements implement it. `core` implements it for `Option<T>` and
+  `Result<T, E>` if their arguments do.
+- **An empty impl requests structural ordering.** `impl Ord for Version {}`
+  compares the fields in declaration order and the first that differs decides;
+  what follows it is not compared. Enums compare the position of the variant in
+  the declaration first, then the fields of the variant both have. Tuples and
+  arrays compare their elements in the same way. Every part must implement
+  `Ord` (T066). By the same rule `Some(x) < None` and `Ok(x) < Err(e)`: that is
+  the order in which `core` declares them.
+- **An impl that supplies `cmp` defines a custom order.** The compiler uses that
+  method wherever two values of the type are ordered, also as parts of another
+  type. As with `eq`, a `cmp` that uses `<` on its own operands calls itself.
+- `Ord` requires `Eq`, and `cmp` must agree with `==`: `Equal` exactly for equal
+  values. A type with an `eq` of its own therefore cannot have an empty
+  `impl Ord` (T067). That a supplied `cmp` agrees is the author's promise; the
+  compiler does not check it.
+- **Floats** have `<`, `>`, `<=` and `>=` themselves, by IEEE: every comparison
+  with NaN is false. That is not a total order, so floats do not implement
+  `Ord`; a type that contains one has no empty `impl Ord`, and must supply `cmp`.
+- `bool` has no order.
+- `x.cmp(y)` works on every type that implements `Ord`, the built-in ones
+  included, unless a trait of the program gives the type a `cmp`.
+
 ## 5. Patterns
 
 Wildcard, bindings (`var x` mutable), literals, ranges (integers and
@@ -362,7 +402,9 @@ T — types
 | T062 | `inout` argument without `&` |
 | T063 | misplaced `&` / `take` marker |
 | T064 | trait bound not satisfied |
-| T066 | `impl Eq` for a type that is not a struct or enum, or without an `eq` while a part does not implement `Eq` |
+| T066 | `impl Eq` (`Ord`) for a type that is not a struct or enum, or without an `eq` (`cmp`) while a part does not implement `Eq` (`Ord`) |
+| T067 | `impl Ord` without a `cmp` for a type with an `eq` of its own |
+| T068 | impl of a trait for a type that does not implement one of its supertraits |
 | T065 | function used as a value has `inout`/`own` parameters or a borrowed return (function types carry no modes) |
 | T070 | `break`/`continue` misuse |
 | T071 | invalid `for` range |

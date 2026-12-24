@@ -27,6 +27,7 @@ pub struct Lowerer<'s, 'a> {
     funcs: HashMap<(DefId, Vec<Ty>), FuncId>,
     consts: HashMap<DefId, FuncId>,
     eqs: HashMap<Ty, FuncId>,
+    ords: HashMap<Ty, FuncId>,
     custom_eq: HashMap<Ty, bool>,
     structs: HashMap<(DefId, Vec<Ty>), StructId>,
     enums: HashMap<(DefId, Vec<Ty>), EnumId>,
@@ -58,6 +59,8 @@ enum Job {
     Const(FuncId, DefId),
     /// The equality of a type in which some part has an `eq` of its own.
     Eq(FuncId, Ty),
+    /// The structural order of a compound type.
+    Ord(FuncId, Ty),
 }
 
 /// Lower every non-generic function of the user package (and, on demand,
@@ -70,6 +73,7 @@ pub fn lower_package(s: &mut Sema) -> (Module, HashMap<DefId, FuncId>, Vec<Lower
         funcs: HashMap::new(),
         consts: HashMap::new(),
         eqs: HashMap::new(),
+        ords: HashMap::new(),
         custom_eq: HashMap::new(),
         structs: HashMap::new(),
         enums: HashMap::new(),
@@ -98,7 +102,8 @@ pub fn lower_package(s: &mut Sema) -> (Module, HashMap<DefId, FuncId>, Vec<Lower
         match job {
             Job::Fn(fid, d, args) => l.lower_fn(fid, d, &args),
             Job::Const(fid, d) => l.lower_const(fid, d),
-            Job::Eq(fid, t) => l.lower_eq(fid, t),
+            Job::Eq(fid, t) => l.lower_comparison(fid, t, false),
+            Job::Ord(fid, t) => l.lower_comparison(fid, t, true),
         }
     }
     l.consts_do_not_print();
@@ -273,12 +278,16 @@ impl<'s, 'a> Lowerer<'s, 'a> {
         (d, args.to_vec())
     }
 
-    /// The `eq` that an impl for this struct or enum defines itself.
-    fn own_eq(&mut self, t: &Ty) -> Option<(DefId, Vec<Ty>)> {
-        let m = self.s.eq_method;
+    /// The method (`eq` or `cmp`) that an impl for this struct or enum
+    /// supplies itself.
+    fn own_method(&mut self, m: DefId, t: &Ty) -> Option<(DefId, Vec<Ty>)> {
         let r =
             matches!(t, Ty::Adt(..)).then(|| self.resolve_method(m, std::slice::from_ref(t)))?;
         (r.0 != m).then_some(r)
+    }
+
+    fn own_eq(&mut self, t: &Ty) -> Option<(DefId, Vec<Ty>)> {
+        self.own_method(self.s.eq_method, t)
     }
 
     /// Does comparing two values of type `t` call an `eq` a program wrote? If
@@ -310,28 +319,50 @@ impl<'s, 'a> Lowerer<'s, 'a> {
         if let Some(&f) = self.eqs.get(t) {
             return f;
         }
-        let r = Type::Ref {
-            mutable: false,
-            ty: Box::new(self.ty(t)),
-        };
-        let fid = self.m.funcs.len() as FuncId;
-        let name = format!("eq<{}>", self.s.ty_str(t));
-        self.m.funcs.push(Func {
-            name,
-            kind: FuncKind::Defined,
-            params: vec![r.clone(), r],
-            ret: Type::Bool,
-            slots: vec![],
-            slot_names: vec![],
-            values: vec![],
-            blocks: vec![],
-        });
+        let fid = self.comparison_fn("eq", t, Type::Bool);
         self.eqs.insert(t.clone(), fid);
         self.queue.push(Job::Eq(fid, t.clone()));
         fid
     }
 
-    fn lower_eq(&mut self, fid: FuncId, t: Ty) {
+    /// `fn(&T, &T) -> Ordering`: the first part that differs decides.
+    fn ord_fn(&mut self, t: &Ty) -> FuncId {
+        if let Some(&f) = self.ords.get(t) {
+            return f;
+        }
+        let ret = self.ordering();
+        let fid = self.comparison_fn("cmp", t, ret);
+        self.ords.insert(t.clone(), fid);
+        self.queue.push(Job::Ord(fid, t.clone()));
+        fid
+    }
+
+    /// The type `core.Ordering`.
+    fn ordering(&mut self) -> Type {
+        self.ty(&Ty::Adt(self.s.ordering, vec![]))
+    }
+
+    fn comparison_fn(&mut self, what: &str, t: &Ty, ret: Type) -> FuncId {
+        let r = Type::Ref {
+            mutable: false,
+            ty: Box::new(self.ty(t)),
+        };
+        let fid = self.m.funcs.len() as FuncId;
+        let name = format!("{what}<{}>", self.s.ty_str(t));
+        self.m.funcs.push(Func {
+            name,
+            kind: FuncKind::Defined,
+            params: vec![r.clone(), r],
+            ret,
+            slots: vec![],
+            slot_names: vec![],
+            values: vec![],
+            blocks: vec![],
+        });
+        fid
+    }
+
+    fn lower_comparison(&mut self, fid: FuncId, t: Ty, order: bool) {
         let body = hir::Body {
             def: 0,
             locals: vec![],
@@ -342,8 +373,9 @@ impl<'s, 'a> Lowerer<'s, 'a> {
             value: hir::Expr::error((0, 0)),
         };
         let params = self.m.funcs[fid as usize].params.clone();
-        let mut fx = Fx::new(self, 0, (vec![], vec![]), &body, params, Type::Bool);
-        fx.eq_parts(&t);
+        let ret = self.m.funcs[fid as usize].ret.clone();
+        let mut fx = Fx::new(self, 0, (vec![], vec![]), &body, params, ret);
+        fx.compare_parts(&t, order);
         let f = fx.finish();
         let slot = &mut self.m.funcs[fid as usize];
         slot.slots = f.slots;
@@ -617,6 +649,27 @@ impl<'s, 'a> Lowerer<'s, 'a> {
                 },
                 None,
             );
+        }
+        if fx.l.s.ord_method == d {
+            // The default `cmp`: the structural order (its body in `core` is a
+            // placeholder).
+            let refs: Vec<ValueId> = entry_params
+                .iter()
+                .zip(&pmodes)
+                .map(|(&v, m)| match m {
+                    PMode::Value => fx.spill(v),
+                    _ => v,
+                })
+                .collect();
+            let v = fx.ord_refs(refs[0], refs[1], &args[0]);
+            fx.emit_return(v);
+            let f = fx.finish();
+            let slot = &mut self.m.funcs[fid as usize];
+            slot.slots = f.slots;
+            slot.slot_names = f.slot_names;
+            slot.values = f.values;
+            slot.blocks = f.blocks;
+            return;
         }
         if fx.l.s.print == d {
             let a = entry_params[0];
@@ -1669,6 +1722,18 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
             let args = vec![a, b];
             return self.val(InstKind::Call { f, args }, Type::Bool);
         };
+        self.call_comparison(d, args, a, b, ty)
+    }
+
+    /// Call an `eq` or `cmp` with the values behind two references.
+    fn call_comparison(
+        &mut self,
+        d: DefId,
+        args: Vec<Ty>,
+        a: ValueId,
+        b: ValueId,
+        ty: Type,
+    ) -> ValueId {
         let f = self.l.func(d, args);
         let modes = self.l.modes[&f].clone();
         let args = [a, b]
@@ -1679,13 +1744,116 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
                 _ => r,
             })
             .collect();
-        self.val(InstKind::Call { f, args }, Type::Bool)
+        let ret = self.l.m.funcs[f as usize].ret.clone();
+        self.val(InstKind::Call { f, args }, ret)
     }
 
-    /// The body of `eq_fn` for `t`: compare the two parameters part by part.
-    fn eq_parts(&mut self, t: &Ty) {
+    /// Is this a comparison that PIR's `cmp` does not do by itself?
+    fn is_compound_comparison(&mut self, op: &str, lhs: &hir::Expr) -> bool {
+        let t = self.subst_ty(&lhs.ty);
+        match op {
+            "==" | "!=" => self.l.has_custom_eq(&t),
+            "<" | "<=" | ">" | ">=" => matches!(t, Ty::Adt(..) | Ty::Tuple(_) | Ty::Array(..)),
+            _ => false,
+        }
+    }
+
+    /// The value `Ordering.<name>`.
+    fn ordering(&mut self, name: &str) -> ValueId {
+        let ty = self.l.ordering();
+        let Type::Enum(id) = ty else { unreachable!() };
+        let variant = self.l.named_variant(self.l.s.ordering, name);
+        let fields = vec![];
+        self.val(
+            InstKind::Variant {
+                id,
+                variant,
+                fields,
+            },
+            ty,
+        )
+    }
+
+    /// `o == Ordering.<name>`, or `!=`.
+    fn ordering_is(&mut self, o: ValueId, op: CmpOp, name: &str) -> ValueId {
+        let variant = self.l.named_variant(self.l.s.ordering, name);
+        let a = self.val(InstKind::Tag { v: o }, Type::Int(IntTy::U32));
+        let b = self.konst(Const::Int(variant as u128, IntTy::U32));
+        self.val(InstKind::Cmp { op, a, b }, Type::Bool)
+    }
+
+    /// The order of two values of a basic type that PIR compares: `Less`,
+    /// `Equal` or `Greater`.
+    fn ord_basic(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        let ty = self.l.ordering();
+        let (join, r) = self.new_block(std::slice::from_ref(&ty));
+        for (op, name) in [(CmpOp::Lt, "Less"), (CmpOp::Gt, "Greater")] {
+            let c = self.val(InstKind::Cmp { op, a, b }, Type::Bool);
+            let (yes, _) = self.new_block(&[]);
+            let (no, _) = self.new_block(&[]);
+            self.term(Term::CondBr {
+                c,
+                t: (yes, vec![]),
+                f: (no, vec![]),
+            });
+            self.switch_to(yes);
+            let v = self.ordering(name);
+            self.term(Term::Br(join, vec![v]));
+            self.switch_to(no);
+        }
+        let v = self.ordering("Equal");
+        self.term(Term::Br(join, vec![v]));
+        self.switch_to(join);
+        r[0]
+    }
+
+    /// The order of the values behind two references to type `t`.
+    fn ord_refs(&mut self, a: ValueId, b: ValueId, t: &Ty) -> ValueId {
+        let ty = self.l.ty(t);
+        if !matches!(t, Ty::Adt(..) | Ty::Tuple(_) | Ty::Array(..)) {
+            let [a, b] =
+                [a, b].map(|r| self.val(InstKind::LoadRef { r, path: vec![] }, ty.clone()));
+            return self.ord_basic(a, b);
+        }
+        match self.l.own_method(self.l.s.ord_method, t) {
+            Some((d, args)) => self.call_comparison(d, args, a, b, ty),
+            None => {
+                let f = self.l.ord_fn(t);
+                let args = vec![a, b];
+                let ret = self.l.ordering();
+                self.val(InstKind::Call { f, args }, ret)
+            }
+        }
+    }
+
+    /// Compare one part of two values and go on if it is the same in both.
+    /// Otherwise leave to `differ`, with the order of the part if `order`.
+    fn part_refs(&mut self, a: ValueId, b: ValueId, t: &Ty, order: bool, differ: BlockId) {
+        let (c, args) = if order {
+            let o = self.ord_refs(a, b, t);
+            (self.ordering_is(o, CmpOp::Eq, "Equal"), vec![o])
+        } else {
+            (self.eq_refs(a, b, t), vec![])
+        };
+        let (next, _) = self.new_block(&[]);
+        self.term(Term::CondBr {
+            c,
+            t: (next, vec![]),
+            f: (differ, args),
+        });
+        self.switch_to(next);
+    }
+
+    /// The body of `eq_fn` or `ord_fn` for `t`: compare the two parameters part
+    /// by part.
+    fn compare_parts(&mut self, t: &Ty, order: bool) {
         let (a, b) = (self.entry_params[0], self.entry_params[1]);
-        let (differ, _) = self.new_block(&[]);
+        let differ_params = if order {
+            vec![self.l.ordering()]
+        } else {
+            vec![]
+        };
+        let (differ, order_of_part) = self.new_block(&differ_params);
         let field = |s: &mut Self, r: ValueId, p: Proj, t: &Ty| {
             let ty = Box::new(s.l.ty(t));
             let mutable = false;
@@ -1709,7 +1877,6 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
                     [0, 1, n as u128].map(|k| self.konst(Const::Int(k, IntTy::Usize)));
                 let (head, i) = self.new_block(std::slice::from_ref(&size));
                 let (body, _) = self.new_block(&[]);
-                let (next, _) = self.new_block(&[]);
                 let (same, _) = self.new_block(&[]);
                 self.term(Term::Br(head, vec![zero]));
                 self.switch_to(head);
@@ -1726,26 +1893,29 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
                 self.switch_to(body);
                 let x = field(self, a, Proj::Index(i[0]), e);
                 let y = field(self, b, Proj::Index(i[0]), e);
-                let c = self.eq_refs(x, y, e);
-                let (t, f) = ((next, vec![]), (differ, vec![]));
-                self.term(Term::CondBr { c, t, f });
-                self.switch_to(next);
+                self.part_refs(x, y, e, order, differ);
                 let i = self.binop("+%", i[0], one, size);
                 self.term(Term::Br(head, vec![i]));
                 self.switch_to(same);
                 vec![]
             }
             Ty::Adt(d, args) => {
-                self.eq_variants(*d, args, a, b, differ);
+                self.compare_variants(*d, args, a, b, order, differ);
                 vec![]
             }
-            _ => unreachable!("only compound types contain an `eq` of their own"),
+            _ => unreachable!("only compound types have parts"),
         };
         for (i, t) in parts.iter().enumerate() {
             let x = field(self, a, Proj::Field(i as u32), t);
             let y = field(self, b, Proj::Field(i as u32), t);
-            let c = self.eq_refs(x, y, t);
-            self.guard(c, differ);
+            self.part_refs(x, y, t, order, differ);
+        }
+        if order {
+            let v = self.ordering("Equal");
+            self.term(Term::Ret(v));
+            self.switch_to(differ);
+            self.term(Term::Ret(order_of_part[0]));
+            return;
         }
         for (block, v) in [(None, true), (Some(differ), false)] {
             if let Some(b) = block {
@@ -1757,14 +1927,34 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
     }
 
     /// Enums: the variants first, then the fields of the one both have.
-    fn eq_variants(&mut self, d: DefId, args: &[Ty], a: ValueId, b: ValueId, differ: BlockId) {
+    fn compare_variants(
+        &mut self,
+        d: DefId,
+        args: &[Ty],
+        a: ValueId,
+        b: ValueId,
+        order: bool,
+        differ: BlockId,
+    ) {
         let ety = self.l.ty(&Ty::Adt(d, args.to_vec()));
         let [a, b] = [a, b].map(|r| self.val(InstKind::LoadRef { r, path: vec![] }, ety.clone()));
         let u32t = Type::Int(IntTy::U32);
         let [ta, tb] = [a, b].map(|v| self.val(InstKind::Tag { v }, u32t.clone()));
-        let op = CmpOp::Eq;
-        let c = self.val(InstKind::Cmp { op, a: ta, b: tb }, Type::Bool);
-        self.guard(c, differ);
+        if order {
+            let o = self.ord_basic(ta, tb);
+            let c = self.ordering_is(o, CmpOp::Eq, "Equal");
+            let (next, _) = self.new_block(&[]);
+            self.term(Term::CondBr {
+                c,
+                t: (next, vec![]),
+                f: (differ, vec![o]),
+            });
+            self.switch_to(next);
+        } else {
+            let op = CmpOp::Eq;
+            let c = self.val(InstKind::Cmp { op, a: ta, b: tb }, Type::Bool);
+            self.guard(c, differ);
+        }
         let adt = self.l.s.adt(d);
         let AdtKind::Enum(vs) = &adt.kind else {
             unreachable!()
@@ -1791,8 +1981,13 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
                     let (variant, idx) = (n as u32, i as u32);
                     self.val(InstKind::VariantField { v, variant, idx }, ty.clone())
                 });
-                let c = self.eq_vals(x, y, &t);
-                self.guard(c, differ);
+                if order {
+                    let (x, y) = (self.spill(x), self.spill(y));
+                    self.part_refs(x, y, &t, order, differ);
+                } else {
+                    let c = self.eq_vals(x, y, &t);
+                    self.guard(c, differ);
+                }
             }
             self.term(Term::Br(same, vec![]));
         }
@@ -2165,12 +2360,7 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
                 self.switch_to(join);
                 Some(ps[0])
             }
-            HE::Binary { op, lhs, rhs }
-                if matches!(op.as_str(), "==" | "!=") && {
-                    let t = self.subst_ty(&lhs.ty);
-                    self.l.has_custom_eq(&t)
-                } =>
-            {
+            HE::Binary { op, lhs, rhs } if self.is_compound_comparison(op, lhs) => {
                 let t = self.subst_ty(&lhs.ty);
                 // An operand is its value at the moment it is evaluated: if the
                 // right one might write, the left one is copied first.
@@ -2181,6 +2371,16 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
                     let a = self.spill(a);
                     (a, self.borrow_arg(rhs, false)?)
                 };
+                if !matches!(op.as_str(), "==" | "!=") {
+                    let o = self.ord_refs(a, b, &t);
+                    let (o_is, v) = match op.as_str() {
+                        "<" => (CmpOp::Eq, "Less"),
+                        ">" => (CmpOp::Eq, "Greater"),
+                        "<=" => (CmpOp::Ne, "Greater"),
+                        _ => (CmpOp::Ne, "Less"),
+                    };
+                    return Some(self.ordering_is(o, o_is, v));
+                }
                 let r = self.eq_refs(a, b, &t);
                 Some(if op == "==" {
                     r

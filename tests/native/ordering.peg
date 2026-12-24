@@ -1,0 +1,150 @@
+//@ result: [false, false, false, true]
+//@ output: true
+//@ output: true
+//@ output: true
+//@ output: false
+//@ output: true
+//@ output: true
+//@ output: true
+//@ output: Less
+//@ output: Equal
+//@ output: Greater
+//@ output: Less
+//@ output: true
+//@ output: true
+//@ output: true
+//@ output: 3
+//@ output: true
+//@ output: 3
+//@ output: true
+//@ output: true
+//@ output: 1
+//@ output: 4
+//@ output: true
+//@ output: true
+//@ output: false
+//@ output: 9
+//@ output: é
+//@ output: true
+// `<`, `>`, `<=`, `>=` and `cmp` through `Ord` (spec/semantics.md §4.10).
+use std.io
+
+struct Version {
+    major: i32
+    minor: i32
+    tag: str
+}
+impl Eq for Version {}
+impl Ord for Version {}
+
+fn version(major: i32, minor: i32, tag: str) -> Version = Version { major, minor, tag }
+
+enum Shape {
+    Empty,
+    Circle(i32),
+    Rect { w: i32, h: i32 },
+}
+impl Eq for Shape {}
+impl Ord for Shape {}
+
+// A field with no order, and an order of its own that says when it runs.
+struct Task {
+    urgency: i32
+    cost: f64
+}
+impl Eq for Task {
+    fn eq(self, other: Self) -> bool = self.urgency == other.urgency
+}
+impl Ord for Task {
+    // The most urgent one first.
+    fn cmp(self, other: Self) -> Ordering {
+        io.print(self.urgency)
+        other.urgency.cmp(self.urgency)
+    }
+}
+
+fn task(urgency: i32) -> Task = Task { urgency, cost: 0.5 }
+
+struct Pair<T> {
+    a: T
+    b: T
+}
+impl<T: Eq> Eq for Pair<T> {}
+impl<T: Ord> Ord for Pair<T> {}
+
+// By `b`, then by `a`: a `cmp` built from the `cmp` of its parts.
+struct Reversed {
+    a: i32
+    b: str
+}
+impl Eq for Reversed {}
+impl Ord for Reversed {
+    fn cmp(self, other: Self) -> Ordering = match self.b.cmp(other.b) {
+        Equal => self.a.cmp(other.a),
+        o => o,
+    }
+}
+
+fn name(o: Ordering) -> str = match o {
+    Less => "Less",
+    Equal => "Equal",
+    Greater => "Greater",
+}
+
+fn largest<T: Ord + Copy, const N: usize>(xs: [T; N]) -> T {
+    var m = xs[0]
+    for i in 1..xs.len {
+        if xs[i] > m { m = xs[i] }
+    }
+    m
+}
+
+fn none<T>() -> Option<T> = None
+
+fn main() -> [bool; 4] {
+    // Fields in declaration order; the first that differs decides.
+    io.print(version(1, 9, "z") < version(2, 0, "a")) // true
+    io.print(version(1, 2, "b") > version(1, 2, "a")) // true
+    io.print(version(1, 2, "a") <= version(1, 2, "a")) // true
+    io.print(version(1, 2, "a") >= version(1, 3, "a")) // false
+    // Variants in declaration order, then the fields of the shared one.
+    io.print(Shape.Empty < Shape.Circle(-5)) // true
+    io.print(Shape.Rect { w: 0, h: 0 } > Shape.Circle(9)) // true
+    io.print(Shape.Rect { w: 1, h: 9 } < Shape.Rect { w: 2, h: 0 }) // true
+    // `cmp` on any type with an order.
+    io.print(name(3i32.cmp(5))) // Less
+    io.print(name("a".cmp("a"))) // Equal
+    io.print(name((1, "b").cmp((1, "a")))) // Greater
+    io.print(name([1, 2, 3].cmp([1, 3, 0]))) // Less
+    // `Some` is declared before `None`, and `Ok` before `Err`.
+    io.print(Some(9) < none<i32>()) // true
+    io.print(Some(1) < Some(2)) // true
+    io.print(Ok<i32, str>(9) < Err("")) // true
+    // An operator on a type with a `cmp` of its own calls it once.
+    io.print(task(3) < task(2))
+    // 3
+    // true
+    io.print(task(3) >= task(3))
+    // 3
+    // true
+    // So does a type that contains one; nothing after a difference is compared.
+    io.print((1, task(1)) < (2, task(1))) // true
+    io.print(Pair { a: task(1), b: task(4) }.cmp(Pair { a: task(1), b: task(5) }) == Ordering.Greater)
+    // 1
+    // 4
+    // true
+    io.print(Reversed { a: 9, b: "a" } < Reversed { a: 1, b: "b" }) // true
+    io.print(Reversed { a: 9, b: "a" } < Reversed { a: 1, b: "a" }) // false
+    // Generic code that needs only `T: Ord`.
+    io.print(largest([3, 9, 2])) // 9
+    io.print(largest(["b", "é", "c"])) // é
+    // The left operand is the value it had when it was evaluated.
+    var v = version(1, 0, "")
+    io.print(v < {
+        v = version(9, 0, "")
+        version(2, 0, "")
+    }) // true
+    // Floats compare directly, and nothing is ordered with NaN.
+    let nan = 0.0 / 0.0
+    [nan < 1.0, nan >= 1.0, -0.0 < 0.0, 1.0 < 2.0]
+}
