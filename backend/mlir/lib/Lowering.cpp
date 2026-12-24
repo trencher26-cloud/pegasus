@@ -24,6 +24,8 @@
 
 #include "pegasus/mlir/PegasusDialect.h"
 
+#include "../../src/large.hpp"
+
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
@@ -187,6 +189,32 @@ struct Info {
           d.variants.push_back(std::move(v));
         }
   }
+  // Large values (large.hpp): kept in memory, their operands are pointers.
+  uint64_t leaves(Type t) const {
+    using native::leaves_add;
+    uint64_t n = 0;
+    if (isa<StrType>(t)) return 2;
+    if (auto at = dyn_cast<ArrayType>(t)) return leaves_add(0, leaves(at.getElem()), at.getLen());
+    if (isa<TupleType, StructType>(t)) {
+      for (Type e : fields(t)) n = leaves_add(n, leaves(e));
+      return n;
+    }
+    if (isSum(t)) {
+      n = 1;
+      for (const VariantDef &v : sum(t).variants)
+        for (Type e : v.fields) n = leaves_add(n, leaves(e));
+      return n;
+    }
+    return 1;
+  }
+  bool large(Type t) const {
+    if (!isa<TupleType, StructType, ArrayType, EnumType, FnType>(t)) return false;
+    auto it = large_.find(t.getAsOpaquePointer());
+    if (it != large_.end()) return it->second;
+    return large_[t.getAsOpaquePointer()] = leaves(t) > native::large_leaves();
+  }
+  mutable std::map<const void *, bool> large_;
+
   // Field types of a tuple or struct.
   std::vector<Type> fields(Type t) const {
     if (auto tt = dyn_cast<TupleType>(t)) return {tt.getElems().begin(), tt.getElems().end()};
@@ -274,7 +302,6 @@ public:
   // Structural equality is unrolled; the direct emitter bounds arrays.
   void equality(Type t) const {
     if (auto at = dyn_cast<ArrayType>(t)) {
-      if (at.getLen() > 1024) throw Unsupported("comparison of arrays longer than 1024 elements");
       return equality(at.getElem());
     }
     if (isa<TupleType, StructType>(t))
@@ -289,7 +316,6 @@ public:
   void printable(Type t) const {
     if (isa<IntType, BoolType, CharType, StrType, FloatType, FnType>(t)) return;
     if (auto at = dyn_cast<ArrayType>(t)) {
-      if (at.getLen() > 4096) throw Unsupported("printing arrays longer than 4096 elements");
       return printable(at.getElem());
     }
     if (isa<TupleType, StructType>(t)) {
@@ -335,6 +361,7 @@ private:
 // Types
 //===----------------------------------------------------------------------===//
 
+// The layout of a value in memory.
 class PgTypeConverter : public TypeConverter {
 public:
   PgTypeConverter(MLIRContext *ctx, const Info &info) {
@@ -394,6 +421,18 @@ private:
   }
 };
 
+// The type of an operand, argument or result: a pointer for a large value.
+// (Its overloads are tried last to first.)
+class OperandConverter : public PgTypeConverter {
+public:
+  OperandConverter(MLIRContext *ctx, const Info &info) : PgTypeConverter(ctx, info) {
+    addConversion([ctx, &info](Type t) -> std::optional<Type> {
+      if (info.large(t)) return LLVM::LLVMPointerType::get(ctx);
+      return std::nullopt;
+    });
+  }
+};
+
 //===----------------------------------------------------------------------===//
 // 3. The module library: runtime, strings, helpers
 //===----------------------------------------------------------------------===//
@@ -411,12 +450,14 @@ APInt maxSigned(unsigned w) { return APInt::getSignedMaxValue(w); }
 
 class Lib {
 public:
-  Lib(ModuleOp mod, const Info &info, const TypeConverter &tc)
-      : mod_(mod), ctx_(mod.getContext()), info_(info), tc_(tc) {}
+  Lib(ModuleOp mod, const Info &info, const TypeConverter &operands, const TypeConverter &memory)
+      : mod_(mod), ctx_(mod.getContext()), info_(info), tc_(operands), mem_(memory) {}
 
   const Info &info() const { return info_; }
   MLIRContext *ctx() const { return ctx_; }
-  Type conv(Type t) const { return tc_.convertType(t); }
+  Type conv(Type t) const { return tc_.convertType(t); }  // operands
+  Type mem(Type t) const { return mem_.convertType(t); }   // memory
+  bool large(Type t) const { return info_.large(t); }
   Type ptr() const { return LLVM::LLVMPointerType::get(ctx_); }
   Type i(unsigned w) const { return IntegerType::get(ctx_, w); }
   Type voidTy() const { return LLVM::LLVMVoidType::get(ctx_); }
@@ -485,7 +526,7 @@ public:
                                ValueRange idx, TypeRange idxTys) const {
     size_t k = 0;
     for (int64_t step : path) {
-      Type lt = conv(t);
+      Type lt = mem(t);
       if (!lt) return {};
       if (step >= 0) {
         std::vector<Type> fs;
@@ -519,11 +560,71 @@ public:
     return b.create<LLVM::AllocaOp>(op->getLoc(), ptr(), lt, one, 0);
   }
 
+  // Copy a value of pg type t between two addresses.
+  void copy(OpBuilder &b, Location l, Value to, Value from, Type t) const {
+    Value end = b.create<LLVM::GEPOp>(l, ptr(), mem(t), b.create<LLVM::ZeroOp>(l, ptr()), ArrayRef<LLVM::GEPArg>{1});
+    b.create<LLVM::MemcpyOp>(l, to, from, b.create<LLVM::PtrToIntOp>(l, i(64), end), /*isVolatile=*/false);
+  }
+  void write(OpBuilder &b, Location l, Value p, Value v, Type t) const {
+    if (large(t)) copy(b, l, p, v, t);
+    else b.create<LLVM::StoreOp>(l, v, p);
+  }
+  // Read the value of pg type t at p, in op's function: a large one is copied
+  // into storage of its own, which nothing writes again while it is live.
+  Value read(OpBuilder &b, Operation *op, Value p, Type t) const {
+    if (!large(t)) return b.create<LLVM::LoadOp>(op->getLoc(), conv(t), p);
+    Value s = entryAlloca(b, op, mem(t));
+    if (s) copy(b, op->getLoc(), s, p, t);
+    return s;
+  }
+  Value address(OpBuilder &b, Location l, Value v, Type t, ArrayRef<int64_t> at) const {
+    SmallVector<LLVM::GEPArg> idx{0};
+    for (int64_t k : at) idx.push_back(static_cast<int32_t>(k));
+    return b.create<LLVM::GEPOp>(l, ptr(), mem(t), v, idx, /*inbounds=*/true);
+  }
+  // The part of the value v (of pg type t) at the constant indexes `at`,
+  // itself of pg type pt (null: a tag). A large part of a large value is that
+  // value's memory: the whole is live wherever the part is.
+  Value part(OpBuilder &b, Location l, Value v, Type t, ArrayRef<int64_t> at, Type pt) const {
+    if (!large(t)) return b.create<LLVM::ExtractValueOp>(l, v, at);
+    Value p = address(b, l, v, t, at);
+    if (pt && large(pt)) return p;
+    return b.create<LLVM::LoadOp>(l, pt ? conv(pt) : i(32), p);
+  }
+  // Call fn, whose result has pg type ret. A large result is written by the
+  // callee into storage of the caller's.
+  Value callFn(OpBuilder &b, Operation *op, Type ret, StringRef fn, ValueRange args) const {
+    if (!large(ret)) return call1(b, op->getLoc(), conv(ret), fn, args);
+    Value s = entryAlloca(b, op, mem(ret));
+    if (!s) return {};
+    SmallVector<Value> all{s};
+    all.append(args.begin(), args.end());
+    call(b, op->getLoc(), fn, all);
+    return s;
+  }
+  // The variant `k` of the sum type t holding `fields`.
+  Value variant(OpBuilder &b, Operation *op, Type t, int64_t k, ValueRange fields, TypeRange tys) const {
+    Location l = op->getLoc();
+    if (large(t)) {  // the other payloads stay undefined, and are never read
+      Value s = entryAlloca(b, op, mem(t));
+      if (!s) return {};
+      b.create<LLVM::StoreOp>(l, cint(b, l, 32, k), address(b, l, s, t, {0}));
+      for (auto [j, v] : llvm::enumerate(fields))
+        write(b, l, address(b, l, s, t, {k + 1, static_cast<int64_t>(j)}), v, tys[j]);
+      return s;
+    }
+    Value acc = b.create<LLVM::ZeroOp>(l, conv(t));
+    for (auto [j, v] : llvm::enumerate(fields))
+      acc = b.create<LLVM::InsertValueOp>(l, acc, v, ArrayRef<int64_t>{k + 1, static_cast<int64_t>(j)});
+    return b.create<LLVM::InsertValueOp>(l, acc, cint(b, l, 32, k), ArrayRef<int64_t>{0});
+  }
+
   // Structural equality of two values of pg type t (an i1).
   Value equal(OpBuilder &b, Location l, Value x, Value y, Type t) const {
     if (isa<IntType, BoolType, CharType>(t)) return b.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::eq, x, y);
     if (isa<StrType>(t)) return call1(b, l, i(1), "pg.eq.str", {x, y});
     if (isa<FloatType>(t)) return b.create<LLVM::FCmpOp>(l, LLVM::FCmpPredicate::oeq, x, y);
+    if (large(t)) return call1(b, l, i(1), memName("eq", t), {x, y});
     if (Info::isSum(t)) return call1(b, l, i(1), eqName(t), {x, y});
     std::vector<Type> fs;
     if (auto at = dyn_cast<ArrayType>(t)) fs.assign(at.getLen(), at.getElem());
@@ -554,38 +655,130 @@ public:
   // The callee counts the call's depth, so this frame does not.
   void fnCall(OpBuilder &b, Location l, FnType t) {
     if (!helpers_.insert(callName(t)).second) return;
-    Type T = conv(t), R = conv(t.getResult());
-    SmallVector<Type> params{T};
+    Type ret = t.getResult();
+    bool out = large(ret);  // the result goes through a pointer
+    Type R = out ? voidTy() : conv(ret);
+    SmallVector<Type> params;
+    if (out) params.push_back(ptr());
+    params.push_back(conv(t));
     for (Type p : t.getParams()) params.push_back(conv(p));
     auto f = internal(b, l, callName(t), R, params);
     OpBuilder::InsertionGuard g(b);
     Block *entry = b.createBlock(&f.getBody(), {}, params, SmallVector<Location>(params.size(), l));
-    Value v = entry->getArgument(0);
+    Value v = entry->getArgument(out ? 1 : 0);
     SmallVector<APInt> keys;
     SmallVector<Block *> dests;
     for (auto [k, var] : llvm::enumerate(info_.sum(t).variants)) {
       keys.push_back(APInt(32, k));
       dests.push_back(b.createBlock(&f.getBody(), f.getBody().end()));
       SmallVector<Value> args;
+      if (out) args.push_back(entry->getArgument(0));
       for (size_t j = 0; j < var.fields.size(); ++j)
-        args.push_back(b.create<LLVM::ExtractValueOp>(
-            l, v, ArrayRef<int64_t>{static_cast<int64_t>(k) + 1, static_cast<int64_t>(j)}));
-      for (BlockArgument x : entry->getArguments().drop_front()) args.push_back(x);
-      b.create<LLVM::ReturnOp>(l, call1(b, l, R, var.callee, args));
+        args.push_back(part(b, l, v, t, {static_cast<int64_t>(k) + 1, static_cast<int64_t>(j)}, var.fields[j]));
+      for (BlockArgument x : entry->getArguments().drop_front(out ? 2 : 1)) args.push_back(x);
+      if (out) {
+        call(b, l, var.callee, args);
+        b.create<LLVM::ReturnOp>(l, ValueRange{});
+      } else {
+        b.create<LLVM::ReturnOp>(l, call1(b, l, R, var.callee, args));
+      }
     }
     Block *bad = b.createBlock(&f.getBody(), f.getBody().end());
     call(b, l, "pg_rt_trap", {str(b, l, "reached unreachable code (compiler bug)")});
     b.create<LLVM::UnreachableOp>(l);
     b.setInsertionPointToEnd(entry);
-    Value tag = b.create<LLVM::ExtractValueOp>(l, v, ArrayRef<int64_t>{0});
+    Value tag = part(b, l, v, t, {0}, Type());
     SmallVector<ValueRange> none(dests.size(), ValueRange{});
     b.create<LLVM::SwitchOp>(l, tag, bad, ValueRange{}, keys, dests, none);
   }
 
   // ---- module-level declarations and helpers (before the conversion)
 
-  // Define the equality helper of every enum and function type inside t.
+  // pg.<what>.m<k>: a helper for one large type.
+  std::string memName(const char *what, Type t) const {
+    auto it = memNames_.find(t.getAsOpaquePointer());
+    return std::string("pg.") + what + ".m" + (it == memNames_.end() ? "?" : it->second);
+  }
+  std::string nameMem(const char *what, Type t) {
+    memNames_.try_emplace(t.getAsOpaquePointer(), std::to_string(memNames_.size()));
+    return memName(what, t);
+  }
+
+  // pg.eq.m<k>(ptr, ptr): equality of two large values, the direct emitter's
+  // helper. Elements are compared in a loop, and of an enum only the active
+  // variant.
+  void memEq(OpBuilder &b, Location l, Type t) {
+    std::string nm = nameMem("eq", t);
+    if (!helpers_.insert(nm).second) return;
+    std::vector<Type> parts;
+    if (auto at = dyn_cast<ArrayType>(t)) parts.push_back(at.getElem());
+    else if (Info::isSum(t))
+      for (const VariantDef &v : info_.sum(t).variants) parts.insert(parts.end(), v.fields.begin(), v.fields.end());
+    else parts = info_.fields(t);
+    for (Type e : parts) enumEq(b, l, e);
+    auto f = internal(b, l, nm, i(1), {ptr(), ptr()});
+    f.setArgAttr(0, "llvm.readonly", b.getUnitAttr());
+    f.setArgAttr(1, "llvm.readonly", b.getUnitAttr());
+    OpBuilder::InsertionGuard g(b);
+    Region &body = f.getBody();
+    Block *entry = b.createBlock(&body, {}, {ptr(), ptr()}, {l, l});
+    Value x = entry->getArgument(0), y = entry->getArgument(1);
+    auto all = [&](ArrayRef<Type> fs, int64_t variant) {
+      Value acc = ctrue(b, l);
+      for (auto [k, e] : llvm::enumerate(fs)) {
+        SmallVector<int64_t> at;
+        if (variant >= 0) at.push_back(variant + 1);
+        at.push_back(static_cast<int64_t>(k));
+        Value p = part(b, l, x, t, at, e), q = part(b, l, y, t, at, e);
+        acc = b.create<LLVM::AndOp>(l, acc, equal(b, l, p, q, e));
+      }
+      b.create<LLVM::ReturnOp>(l, acc);
+    };
+    if (isa<TupleType, StructType>(t)) return all(parts, -1);
+    Block *differ = b.createBlock(&body, body.end());
+    b.create<LLVM::ReturnOp>(l, cint(b, l, 1, 0));
+    if (auto at = dyn_cast<ArrayType>(t)) {
+      Type e = at.getElem();
+      Block *head = b.createBlock(&body, body.end(), {i(64)}, {l}), *one = b.createBlock(&body, body.end());
+      Block *next = b.createBlock(&body, body.end()), *same = b.createBlock(&body, body.end());
+      b.create<LLVM::ReturnOp>(l, ctrue(b, l));
+      b.setInsertionPointToEnd(entry);
+      b.create<LLVM::BrOp>(l, ValueRange{cint(b, l, 64, 0)}, head);
+      b.setInsertionPointToEnd(head);
+      Value k = head->getArgument(0);
+      Value more = b.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::ult, k, cint(b, l, 64, at.getLen()));
+      b.create<LLVM::CondBrOp>(l, more, one, same);
+      b.setInsertionPointToEnd(one);
+      auto elem = [&](Value v) -> Value {
+        Value p = b.create<LLVM::GEPOp>(l, ptr(), mem(t), v, ArrayRef<LLVM::GEPArg>{0, k}, true);
+        return large(e) ? p : b.create<LLVM::LoadOp>(l, conv(e), p).getResult();
+      };
+      Value p = elem(x), q = elem(y);
+      b.create<LLVM::CondBrOp>(l, equal(b, l, p, q, e), next, differ);
+      b.setInsertionPointToEnd(next);
+      b.create<LLVM::BrOp>(l, ValueRange{b.create<LLVM::AddOp>(l, k, cint(b, l, 64, 1)).getResult()}, head);
+      return;
+    }
+    Block *which = b.createBlock(&body, body.end());
+    SmallVector<APInt> keys;
+    SmallVector<Block *> dests;
+    for (auto [k, v] : llvm::enumerate(info_.sum(t).variants)) {
+      keys.push_back(APInt(32, k));
+      dests.push_back(b.createBlock(&body, body.end()));
+      all(v.fields, static_cast<int64_t>(k));
+    }
+    b.setInsertionPointToEnd(entry);
+    Value ta = part(b, l, x, t, {0}, Type()), tb = part(b, l, y, t, {0}, Type());
+    b.create<LLVM::CondBrOp>(l, b.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::eq, ta, tb), which, differ);
+    b.setInsertionPointToEnd(which);
+    SmallVector<ValueRange> none(dests.size(), ValueRange{});
+    b.create<LLVM::SwitchOp>(l, ta, differ, ValueRange{}, keys, dests, none);
+  }
+
+  // Define the equality helpers of the enums, function types and large types
+  // inside t.
   void enumEq(OpBuilder &b, Location l, Type t) {
+    if (large(t)) return memEq(b, l, t);
     if (auto at = dyn_cast<ArrayType>(t)) return enumEq(b, l, at.getElem());
     if (isa<TupleType, StructType>(t))
       for (Type e : info_.fields(t)) enumEq(b, l, e);
@@ -861,12 +1054,19 @@ public:
   // Fill an array of more than 64 elements with one value (a loop, as the
   // direct emitter's `repeat`): pg.fill.<n>(ptr dst, elem).
   std::string fill(OpBuilder &b, Location l, ArrayType t) {
-    Type at = conv(t), et = conv(t.getElem());
+    Type at = mem(t), et = conv(t.getElem());
     auto key = fills_.find(at.getAsOpaquePointer());
     if (key != fills_.end()) return key->second;
     std::string nm = "pg.fill." + std::to_string(fills_.size());
     fills_[at.getAsOpaquePointer()] = nm;
+    // Not inlined: LLVM would unroll the loops of nested fills and split the
+    // arrays into thousands of variables, which took it minutes.
     auto f = internal(b, l, nm, voidTy(), {ptr(), et});
+    f.setPassthroughAttr(b.getArrayAttr({b.getStringAttr("noinline")}));
+    f.setArgAttr(0, "llvm.noalias", b.getUnitAttr());
+    f.setArgAttr(0, "llvm.nocapture", b.getUnitAttr());
+    if (large(t.getElem()))
+      for (const char *a : {"llvm.noalias", "llvm.nocapture", "llvm.readonly"}) f.setArgAttr(1, a, b.getUnitAttr());
     OpBuilder::InsertionGuard g(b);
     Block *entry = b.createBlock(&f.getBody(), {}, {ptr(), et}, {l, l});
     Block *head = b.createBlock(&f.getBody(), {}, {i(64)}, {l});
@@ -879,22 +1079,23 @@ public:
     b.create<LLVM::CondBrOp>(l, more, body, done);
     b.setInsertionPointToEnd(body);
     Value p = b.create<LLVM::GEPOp>(l, ptr(), at, entry->getArgument(0), ArrayRef<LLVM::GEPArg>{0, k}, true);
-    b.create<LLVM::StoreOp>(l, entry->getArgument(1), p);
+    write(b, l, p, entry->getArgument(1), t.getElem());
     b.create<LLVM::BrOp>(l, ValueRange{b.create<LLVM::AddOp>(l, k, cint(b, l, 64, 1)).getResult()}, head);
     b.setInsertionPointToEnd(done);
     b.create<LLVM::ReturnOp>(l, ValueRange{});
     return nm;
   }
 
-  // Function results (converted), for calls.
+  // Function results (pg types), for calls.
   std::map<std::string, Type> rets;
 
 private:
   ModuleOp mod_;
   MLIRContext *ctx_;
   const Info &info_;
-  const TypeConverter &tc_;
+  const TypeConverter &tc_, &mem_;
   std::map<std::string, std::string> strs_;
+  std::map<const void *, std::string> memNames_;
   std::set<std::string> helpers_;
   std::map<const void *, std::string> fills_;
 };
@@ -917,16 +1118,25 @@ struct FuncLowering : Pat<func::FuncOp> {
     FunctionType ft = f.getFunctionType();
     if (ft.getNumResults() != 1 || f.isDeclaration()) return rw.notifyMatchFailure(f, "not a Pegasus function");
     TypeConverter::SignatureConversion sig(ft.getNumInputs());
+    bool out = lib.large(ft.getResult(0));
+    if (out) sig.addInputs(lib.ptr());  // where the result goes
     for (auto [k, t] : llvm::enumerate(ft.getInputs())) {
       Type c = conv(t);
       if (!c) return failure();
       sig.addInputs(k, c);
     }
-    Type ret = conv(ft.getResult(0));
+    Type ret = out ? lib.voidTy() : conv(ft.getResult(0));
     if (!ret) return failure();
     auto lf = rw.create<LLVM::LLVMFuncOp>(f.getLoc(), f.getSymName(),
                                           LLVM::LLVMFunctionType::get(ret, sig.getConvertedTypes()),
                                           LLVM::Linkage::Internal);
+    // Large arguments are read-only storage of the caller's, a large result
+    // goes to storage the caller provides.
+    auto attr = [&](unsigned k, StringRef name) { lf.setArgAttr(k, name, rw.getUnitAttr()); };
+    if (out) attr(0, "llvm.noalias"), attr(0, "llvm.nocapture");
+    for (auto [k, t] : llvm::enumerate(ft.getInputs()))
+      if (unsigned n = k + (out ? 1 : 0); lib.large(t))
+        attr(n, "llvm.noalias"), attr(n, "llvm.nocapture"), attr(n, "llvm.readonly");
     rw.inlineRegionBefore(f.getBody(), lf.getBody(), lf.end());
     FailureOr<Block *> entry = rw.convertRegionTypes(&lf.getBody(), *getTypeConverter(), &sig);
     if (failed(entry)) return failure();
@@ -1278,7 +1488,7 @@ struct CastLowering : Pat<CastOp> {
 struct SlotLowering : Pat<SlotOp> {
   using Pat::Pat;
   LogicalResult matchAndRewrite(SlotOp op, OpAdaptor, ConversionPatternRewriter &rw) const override {
-    Type et = conv(cast<SlotType>(op.getType()).getElem());
+    Type et = lib.mem(cast<SlotType>(op.getType()).getElem());
     if (!et) return failure();
     Value one = lib.cint(rw, op.getLoc(), 64, 1);
     rw.replaceOpWithNewOp<LLVM::AllocaOp>(op, lib.ptr(), et, one, 0);
@@ -1295,7 +1505,9 @@ struct LoadLowering : Pat<pg::LoadOp> {
     auto [p, t] = lib.place(rw, op.getLoc(), a.getSlot(), slotElem(op.getSlot()), op.getPath(), a.getIndices(),
                             op.getIndices().getTypes());
     if (!p) return failure();
-    rw.replaceOpWithNewOp<LLVM::LoadOp>(op, conv(t), p);
+    Value v = lib.read(rw, op, p, t);
+    if (!v) return failure();
+    rw.replaceOp(op, v);
     return success();
   }
 };
@@ -1305,7 +1517,9 @@ struct MoveLowering : Pat<MoveOp> {
   LogicalResult matchAndRewrite(MoveOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
     auto [p, t] = lib.place(rw, op.getLoc(), a.getSlot(), slotElem(op.getSlot()), op.getPath(), {}, {});
     if (!p) return failure();
-    rw.replaceOpWithNewOp<LLVM::LoadOp>(op, conv(t), p);
+    Value v = lib.read(rw, op, p, t);
+    if (!v) return failure();
+    rw.replaceOp(op, v);
     return success();
   }
 };
@@ -1316,7 +1530,7 @@ struct StoreLowering : Pat<pg::StoreOp> {
     auto [p, t] = lib.place(rw, op.getLoc(), a.getSlot(), slotElem(op.getSlot()), op.getPath(), a.getIndices(),
                             op.getIndices().getTypes());
     if (!p) return failure();
-    rw.create<LLVM::StoreOp>(op.getLoc(), a.getValue(), p);
+    lib.write(rw, op.getLoc(), p, a.getValue(), t);
     rw.eraseOp(op);
     return success();
   }
@@ -1360,7 +1574,9 @@ struct LoadRefLowering : Pat<LoadRefOp> {
     auto [p, t] = lib.place(rw, op.getLoc(), a.getRef(), pointee(op.getRef()), op.getPath(), a.getIndices(),
                             op.getIndices().getTypes());
     if (!p) return failure();
-    rw.replaceOpWithNewOp<LLVM::LoadOp>(op, conv(t), p);
+    Value v = lib.read(rw, op, p, t);
+    if (!v) return failure();
+    rw.replaceOp(op, v);
     return success();
   }
 };
@@ -1371,7 +1587,7 @@ struct StoreRefLowering : Pat<StoreRefOp> {
     auto [p, t] = lib.place(rw, op.getLoc(), a.getRef(), pointee(op.getRef()), op.getPath(), a.getIndices(),
                             op.getIndices().getTypes());
     if (!p) return failure();
-    rw.create<LLVM::StoreOp>(op.getLoc(), a.getValue(), p);
+    lib.write(rw, op.getLoc(), p, a.getValue(), t);
     rw.eraseOp(op);
     return success();
   }
@@ -1381,26 +1597,30 @@ template <typename Op>
 struct AggregateLowering : Pat<Op> {
   using Pat<Op>::Pat;
   LogicalResult matchAndRewrite(Op op, typename Op::Adaptor a, ConversionPatternRewriter &rw) const override {
-    Type lt = this->conv(op.getType());
+    Type lt = this->conv(op.getType()), t = op.getType();
     if (!lt) return failure();
+    if (this->lib.large(t)) {
+      Value s = this->lib.entryAlloca(rw, op, this->lib.mem(t));
+      if (!s) return failure();
+      for (auto [k, v] : llvm::enumerate(a.getOperands()))
+        this->lib.write(rw, op.getLoc(), this->lib.address(rw, op.getLoc(), s, t, {static_cast<int64_t>(k)}), v,
+                        op->getOperand(k).getType());
+      rw.replaceOp(op, s);
+      return success();
+    }
     rw.replaceOp(op, this->lib.build(rw, op.getLoc(), lt, a.getOperands()));
     return success();
   }
 };
 
-// Enums: { tag, payloads... }; the inactive payloads are zero, never
-// undefined.
+// Enums: { tag, payloads... }. In a small value the inactive payloads are
+// zero, never undefined.
 struct VariantLowering : Pat<VariantOp> {
   using Pat::Pat;
   LogicalResult matchAndRewrite(VariantOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
-    Location l = op.getLoc();
-    Type lt = conv(op.getType());
-    if (!lt) return failure();
-    int64_t variant = op.getVariant();
-    Value acc = rw.create<LLVM::ZeroOp>(l, lt);
-    for (auto [k, v] : llvm::enumerate(a.getFields()))
-      acc = rw.create<LLVM::InsertValueOp>(l, acc, v, ArrayRef<int64_t>{variant + 1, static_cast<int64_t>(k)});
-    rw.replaceOpWithNewOp<LLVM::InsertValueOp>(op, acc, lib.cint(rw, l, 32, variant), ArrayRef<int64_t>{0});
+    Value v = lib.variant(rw, op, op.getType(), op.getVariant(), a.getFields(), op.getFields().getTypes());
+    if (!v) return failure();
+    rw.replaceOp(op, v);
     return success();
   }
 };
@@ -1409,17 +1629,14 @@ struct VariantLowering : Pat<VariantOp> {
 struct ClosureLowering : Pat<ClosureOp> {
   using Pat::Pat;
   LogicalResult matchAndRewrite(ClosureOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
-    Location l = op.getLoc();
-    Type lt = conv(op.getType());
     const EnumDef *d = lib.info().findSum(op.getType());
-    if (!lt || !d) return failure();
+    if (!d) return failure();
     int64_t k = 0, n = static_cast<int64_t>(d->variants.size());
     while (k < n && d->variants[k].callee != op.getCallee()) ++k;
     if (k == n) return failure();
-    Value acc = rw.create<LLVM::ZeroOp>(l, lt);
-    for (auto [j, v] : llvm::enumerate(a.getCaptures()))
-      acc = rw.create<LLVM::InsertValueOp>(l, acc, v, ArrayRef<int64_t>{k + 1, static_cast<int64_t>(j)});
-    rw.replaceOpWithNewOp<LLVM::InsertValueOp>(op, acc, lib.cint(rw, l, 32, k), ArrayRef<int64_t>{0});
+    Value v = lib.variant(rw, op, op.getType(), k, a.getCaptures(), op.getCaptures().getTypes());
+    if (!v) return failure();
+    rw.replaceOp(op, v);
     return success();
   }
 };
@@ -1428,9 +1645,8 @@ struct CallIndirectLowering : Pat<CallIndirectOp> {
   using Pat::Pat;
   LogicalResult matchAndRewrite(CallIndirectOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
     auto ft = cast<FnType>(op.getCallee().getType());
-    Type R = conv(ft.getResult());
-    if (!R) return failure();
-    Value r = lib.call1(rw, op.getLoc(), R, lib.callName(ft), a.getOperands());
+    Value r = lib.callFn(rw, op, ft.getResult(), lib.callName(ft), a.getOperands());
+    if (!r) return failure();
     if (op.getNumResults()) rw.replaceOp(op, r);
     else rw.eraseOp(op);
     return success();
@@ -1440,7 +1656,7 @@ struct CallIndirectLowering : Pat<CallIndirectOp> {
 struct TagLowering : Pat<TagOp> {
   using Pat::Pat;
   LogicalResult matchAndRewrite(TagOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<LLVM::ExtractValueOp>(op, a.getValue(), ArrayRef<int64_t>{0});
+    rw.replaceOp(op, lib.part(rw, op.getLoc(), a.getValue(), op.getValue().getType(), {0}, Type()));
     return success();
   }
 };
@@ -1450,11 +1666,11 @@ struct VariantFieldLowering : Pat<VariantFieldOp> {
   LogicalResult matchAndRewrite(VariantFieldOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
     Location l = op.getLoc();
     int64_t variant = op.getVariant();
-    Value tag = rw.create<LLVM::ExtractValueOp>(l, a.getValue(), ArrayRef<int64_t>{0});
+    Type t = op.getValue().getType();
+    Value tag = lib.part(rw, l, a.getValue(), t, {0}, Type());
     Value ok = rw.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::eq, tag, lib.cint(rw, l, 32, variant));
     lib.check(rw, l, ok, "payload of the wrong variant (compiler bug)");
-    rw.replaceOpWithNewOp<LLVM::ExtractValueOp>(
-        op, a.getValue(), ArrayRef<int64_t>{variant + 1, static_cast<int64_t>(op.getIndex())});
+    rw.replaceOp(op, lib.part(rw, l, a.getValue(), t, {variant + 1, static_cast<int64_t>(op.getIndex())}, op.getType()));
     return success();
   }
 };
@@ -1464,10 +1680,11 @@ struct RepeatLowering : Pat<RepeatOp> {
   LogicalResult matchAndRewrite(RepeatOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
     Location l = op.getLoc();
     auto at = cast<ArrayType>(op.getType());
-    Type lt = conv(at);
+    Type lt = lib.mem(at);
     uint64_t n = op.getCount();
+    bool large = lib.large(at);
     if (!lt) return failure();
-    if (n <= 64) {
+    if (!large && n <= 64) {
       SmallVector<Value> el(n, a.getValue());
       rw.replaceOp(op, lib.build(rw, l, lt, el));
       return success();
@@ -1475,7 +1692,8 @@ struct RepeatLowering : Pat<RepeatOp> {
     Value tmp = lib.entryAlloca(rw, op, lt);
     if (!tmp) return failure();
     lib.call(rw, l, lib.fill(rw, l, at), {tmp, a.getValue()});
-    rw.replaceOpWithNewOp<LLVM::LoadOp>(op, lt, tmp);
+    if (large) rw.replaceOp(op, tmp);
+    else rw.replaceOpWithNewOp<LLVM::LoadOp>(op, lt, tmp);
     return success();
   }
 };
@@ -1483,8 +1701,8 @@ struct RepeatLowering : Pat<RepeatOp> {
 struct ExtractLowering : Pat<ExtractOp> {
   using Pat::Pat;
   LogicalResult matchAndRewrite(ExtractOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<LLVM::ExtractValueOp>(op, a.getAggregate(),
-                                                ArrayRef<int64_t>{static_cast<int64_t>(op.getIndex())});
+    rw.replaceOp(op, lib.part(rw, op.getLoc(), a.getAggregate(), op.getAggregate().getType(),
+                              {static_cast<int64_t>(op.getIndex())}, op.getType()));
     return success();
   }
 };
@@ -1495,14 +1713,18 @@ struct ExtractIndexLowering : Pat<ExtractIndexOp> {
     Location l = op.getLoc();
     auto at = cast<ArrayType>(op.getArray().getType());
     auto it = dyn_cast<IntType>(op.getIndex().getType());
-    Type lt = conv(at), et = conv(at.getElem());
+    Type lt = lib.mem(at), et = conv(at.getElem());
     if (!it || !lt || !et) return failure();
-    Value tmp = lib.entryAlloca(rw, op, lt);
-    if (!tmp) return failure();
-    rw.create<LLVM::StoreOp>(l, a.getArray(), tmp);
+    Value tmp = a.getArray();
+    if (!lib.large(at)) {
+      tmp = lib.entryAlloca(rw, op, lt);
+      if (!tmp) return failure();
+      rw.create<LLVM::StoreOp>(l, a.getArray(), tmp);
+    }
     Value k = lib.index(rw, l, a.getIndex(), it.getBits(), at.getLen());
     Value p = rw.create<LLVM::GEPOp>(l, lib.ptr(), lt, tmp, ArrayRef<LLVM::GEPArg>{0, k}, true);
-    rw.replaceOpWithNewOp<LLVM::LoadOp>(op, et, p);
+    if (lib.large(at.getElem())) rw.replaceOp(op, p);  // part of the array's memory
+    else rw.replaceOpWithNewOp<LLVM::LoadOp>(op, et, p);
     return success();
   }
 };
@@ -1512,7 +1734,8 @@ struct CallLowering : Pat<CallOp> {
   LogicalResult matchAndRewrite(CallOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
     auto it = lib.rets.find(op.getCallee().str());
     if (it == lib.rets.end()) return failure();
-    Value r = lib.call1(rw, op.getLoc(), it->second, op.getCallee(), a.getArgs());
+    Value r = lib.callFn(rw, op, it->second, op.getCallee(), a.getArgs());
+    if (!r) return failure();
     if (op.getNumResults()) rw.replaceOp(op, r);
     else rw.eraseOp(op);
     return success();
@@ -1560,10 +1783,17 @@ struct RetLowering : Pat<RetOp> {
   using Pat::Pat;
   LogicalResult matchAndRewrite(RetOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
     Location l = op.getLoc();
+    Type t = op.getValue().getType();
+    if (lib.large(t)) {
+      auto fn = op->getParentOfType<LLVM::LLVMFuncOp>();
+      if (!fn) return failure();
+      lib.copy(rw, l, fn.getBody().front().getArgument(0), a.getValue(), t);
+    }
     Value g = rw.create<LLVM::AddressOfOp>(l, lib.ptr(), "pg_rt_depth");
     Value d = rw.create<LLVM::LoadOp>(l, lib.i(64), g);
     rw.create<LLVM::StoreOp>(l, rw.create<LLVM::SubOp>(l, d, lib.cint(rw, l, 64, 1)), g);
-    rw.replaceOpWithNewOp<LLVM::ReturnOp>(op, a.getValue());
+    if (lib.large(t)) rw.replaceOpWithNewOp<LLVM::ReturnOp>(op, ValueRange{});
+    else rw.replaceOpWithNewOp<LLVM::ReturnOp>(op, a.getValue());
     return success();
   }
 };
@@ -1615,9 +1845,7 @@ void showSum(Lib &lib, OpBuilder &b, Location l, Type t) {
     s(var.name + (var.fields.empty() ? "" : "("));
     for (auto [j, e] : llvm::enumerate(var.fields)) {
       if (j) s(", ");
-      Value p = b.create<LLVM::ExtractValueOp>(
-          l, v, ArrayRef<int64_t>{static_cast<int64_t>(k) + 1, static_cast<int64_t>(j)});
-      print(lib, b, l, p, e);
+      print(lib, b, l, lib.part(b, l, v, t, {static_cast<int64_t>(k) + 1, static_cast<int64_t>(j)}, e), e);
     }
     if (!var.fields.empty()) s(")");
     b.create<LLVM::ReturnOp>(l, ValueRange{});
@@ -1626,9 +1854,38 @@ void showSum(Lib &lib, OpBuilder &b, Location l, Type t) {
   lib.call(b, l, "pg_rt_trap", {lib.str(b, l, "reached unreachable code (compiler bug)")});
   b.create<LLVM::UnreachableOp>(l);
   b.setInsertionPointToEnd(entry);
-  Value tag = b.create<LLVM::ExtractValueOp>(l, v, ArrayRef<int64_t>{0});
+  Value tag = lib.part(b, l, v, t, {0}, Type());
   SmallVector<ValueRange> none(dests.size(), ValueRange{});
   b.create<LLVM::SwitchOp>(l, tag, bad, ValueRange{}, keys, dests, none);
+}
+
+// pg.show.m<k>(ptr): prints a large array, element by element in a loop.
+void showArray(Lib &lib, OpBuilder &b, Location l, ArrayType t) {
+  std::string nm = lib.nameMem("show", t);
+  if (!lib.defineOnce(nm)) return;
+  Type e = t.getElem();
+  auto f = lib.internal(b, l, nm, lib.voidTy(), {lib.ptr()});
+  OpBuilder::InsertionGuard g(b);
+  Region &body = f.getBody();
+  auto put = [&](Value s) { lib.call(b, l, "pg_rt_print_str", {s}); };
+  Block *entry = b.createBlock(&body, {}, {lib.ptr()}, {l});
+  Block *head = b.createBlock(&body, body.end(), {lib.i(64)}, {l});
+  Block *one = b.createBlock(&body, body.end()), *done = b.createBlock(&body, body.end());
+  put(lib.str(b, l, "]"));
+  b.create<LLVM::ReturnOp>(l, ValueRange{});
+  b.setInsertionPointToEnd(entry);
+  put(lib.str(b, l, "["));
+  b.create<LLVM::BrOp>(l, ValueRange{lib.cint(b, l, 64, 0)}, head);
+  b.setInsertionPointToEnd(head);
+  Value k = head->getArgument(0);
+  Value more = b.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::ult, k, lib.cint(b, l, 64, t.getLen()));
+  b.create<LLVM::CondBrOp>(l, more, one, done);
+  b.setInsertionPointToEnd(one);
+  Value first = b.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::eq, k, lib.cint(b, l, 64, 0));
+  put(b.create<LLVM::SelectOp>(l, first, lib.str(b, l, ""), lib.str(b, l, ", ")));
+  Value p = b.create<LLVM::GEPOp>(l, lib.ptr(), lib.mem(t), entry->getArgument(0), ArrayRef<LLVM::GEPArg>{0, k}, true);
+  print(lib, b, l, lib.large(e) ? p : b.create<LLVM::LoadOp>(l, lib.conv(e), p).getResult(), e);
+  b.create<LLVM::BrOp>(l, ValueRange{b.create<LLVM::AddOp>(l, k, lib.cint(b, l, 64, 1)).getResult()}, head);
 }
 
 void print(Lib &lib, OpBuilder &b, Location l, Value v, Type t) {
@@ -1655,6 +1912,11 @@ void print(Lib &lib, OpBuilder &b, Location l, Value v, Type t) {
     Value n = b.create<LLVM::ExtractValueOp>(l, v, ArrayRef<int64_t>{1});
     return lib.call(b, l, "pg_rt_print_text", {p, n});
   }
+  if (auto at = dyn_cast<ArrayType>(t); at && lib.large(t)) {
+    showArray(lib, b, l, at);
+    lib.call(b, l, lib.memName("show", t), {v});
+    return;
+  }
   if (Info::isSum(t)) {
     showSum(lib, b, l, t);
     lib.call(b, l, lib.showName(t), {v});
@@ -1670,10 +1932,55 @@ void print(Lib &lib, OpBuilder &b, Location l, Value v, Type t) {
   for (size_t k = 0; k < fs.size(); ++k) {
     if (k) s(", ");
     if (sd) s(sd->fieldNames[k] + ": ");
-    Value e = b.create<LLVM::ExtractValueOp>(l, v, ArrayRef<int64_t>{static_cast<int64_t>(k)});
-    print(lib, b, l, e, fs[k]);
+    print(lib, b, l, lib.part(b, l, v, t, {static_cast<int64_t>(k)}, fs[k]), fs[k]);
   }
   s(sd ? " }" : isa<TupleType>(t) ? ")" : "]");
+}
+
+// Large block parameters go through slots: every edge stores its arguments,
+// and the target loads copies. A pointer passed along the edge instead could
+// name storage that the next iteration of a loop writes again.
+void largeBlockParams(OpBuilder &b, func::FuncOp f, const Info &info) {
+  OpBuilder::InsertionGuard g(b);
+  Location l = f.getLoc();
+  SmallVector<Block *> blocks;
+  for (Block &block : llvm::drop_begin(f.getBody()))
+    if (llvm::any_of(block.getArgumentTypes(), [&](Type t) { return info.large(t); })) blocks.push_back(&block);
+  for (Block *block : blocks) {
+    // One block per edge: both sides of a conditional branch may come here,
+    // with different arguments.
+    SmallVector<std::pair<Operation *, unsigned>> edges;
+    for (auto it = block->pred_begin(), e = block->pred_end(); it != e; ++it)
+      edges.push_back({(*it)->getTerminator(), it.getSuccessorIndex()});
+    SmallVector<BrOp> branches;
+    for (auto [term, k] : edges) {
+      if (auto br = dyn_cast<BrOp>(term)) {
+        branches.push_back(br);
+        continue;
+      }
+      SuccessorOperands ops = cast<BranchOpInterface>(term).getSuccessorOperands(k);
+      SmallVector<Value> args(ops.getForwardedOperands());
+      ops.erase(0, ops.size());
+      Block *edge = b.createBlock(block);
+      branches.push_back(b.create<BrOp>(l, args, block));
+      term->setSuccessor(edge, k);
+    }
+    for (unsigned k = block->getNumArguments(); k-- > 0;) {
+      BlockArgument arg = block->getArgument(k);
+      Type t = arg.getType();
+      if (!info.large(t)) continue;
+      b.setInsertionPointToStart(&f.getBody().front());
+      Value slot = b.create<SlotOp>(l, SlotType::get(b.getContext(), t), b.getStringAttr(""));
+      for (BrOp br : branches) {
+        b.setInsertionPoint(br);
+        b.create<pg::StoreOp>(l, slot, br.getArgs()[k], ValueRange{}, ArrayRef<int64_t>{});
+        br.getArgsMutable().erase(k);
+      }
+      b.setInsertionPointToStart(block);
+      arg.replaceAllUsesWith(b.create<pg::LoadOp>(l, t, slot, ValueRange{}, ArrayRef<int64_t>{}).getResult());
+      block->eraseArgument(k);
+    }
+  }
 }
 
 }  // namespace
@@ -1711,16 +2018,17 @@ LowerResult lowerToLLVM(ModuleOp mod) {
     return {LowerStatus::Inconsistent, std::string("PIR inconsistent with its verification: ") + e.what()};
   }
 
-  PgTypeConverter tc(ctx, *info);
-  Lib lib(mod, *info, tc);
+  OperandConverter tc(ctx, *info);
+  PgTypeConverter memory(ctx, *info);
+  Lib lib(mod, *info, tc, memory);
   OpBuilder b(ctx);
   b.setInsertionPointToEnd(mod.getBody());
   lib.declareRuntime(b, l);
   // Results of every function (calls name their callee's result type), and
   // the helpers the bodies need.
   for (auto f : mod.getOps<func::FuncOp>()) {
-    Type r = tc.convertType(f.getFunctionType().getResult(0));
-    if (!r) return {LowerStatus::Failed, "cannot convert the result type of " + f.getSymName().str()};
+    Type r = f.getFunctionType().getResult(0);
+    if (!tc.convertType(r)) return {LowerStatus::Failed, "cannot convert the result type of " + f.getSymName().str()};
     lib.rets[f.getSymName().str()] = r;
     for (Block &blk : f.getBody())
       for (Operation &op : blk) {
@@ -1734,7 +2042,8 @@ LowerResult lowerToLLVM(ModuleOp mod) {
         if (auto co = dyn_cast<pg::CmpOp>(op); co && (co.getPred() == "eq" || co.getPred() == "ne"))
           lib.enumEq(b, l, co.getLhs().getType());
         if (auto ci = dyn_cast<CallIndirectOp>(op)) lib.fnCall(b, l, cast<FnType>(ci.getCallee().getType()));
-        if (auto ro = dyn_cast<RepeatOp>(op); ro && ro.getCount() > 64) lib.fill(b, l, cast<ArrayType>(ro.getType()));
+        if (auto ro = dyn_cast<RepeatOp>(op); ro && (ro.getCount() > 64 || info->large(ro.getType())))
+          lib.fill(b, l, cast<ArrayType>(ro.getType()));
       }
   }
 
@@ -1744,7 +2053,10 @@ LowerResult lowerToLLVM(ModuleOp mod) {
   // above, so the native subset is decided exactly as by the direct emitter.
   {
     IRRewriter rw(ctx);
-    for (auto f : mod.getOps<func::FuncOp>()) (void)eraseUnreachableBlocks(rw, f.getBody());
+    for (auto f : mod.getOps<func::FuncOp>()) {
+      (void)eraseUnreachableBlocks(rw, f.getBody());
+      largeBlockParams(rw, f, *info);
+    }
   }
 
   ConversionTarget target(*ctx);
@@ -1766,7 +2078,13 @@ LowerResult lowerToLLVM(ModuleOp mod) {
   b.setInsertionPointToEnd(mod.getBody());
   auto prog = lib.internal(b, l, "pg.program", lib.voidTy(), {});
   b.createBlock(&prog.getBody());
-  Value r = lib.call1(b, l, lib.rets[entryName], entryName, {});
+  Value r;
+  if (info->large(entryResult)) {
+    r = b.create<LLVM::AllocaOp>(l, lib.ptr(), lib.mem(entryResult), lib.cint(b, l, 64, 1), 0);
+    lib.call(b, l, entryName, {r});
+  } else {
+    r = lib.call1(b, l, lib.conv(entryResult), entryName, {});
+  }
   if (!isUnit(entryResult)) {
     print(lib, b, l, r, entryResult);
     lib.call(b, l, "pg_rt_print_str", {lib.str(b, l, "\n")});

@@ -1,0 +1,108 @@
+//@ result: ([1, 22, 63, 144, 14016, 16014, 14016], Board { cells: [[0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0], [-3, 0, 0, 0, 0, 0]], name: "last" }, [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2], (true, false, false), 3, 11, [7, 3, 19], Play(Board { cells: [[0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]], name: "p" }, 9))
+// Values too large for registers (spec/native.md §3): arrays nested in
+// structs, enums, tuples and closures, passed, returned, selected, swapped,
+// assigned from themselves, compared and printed.
+
+struct Board {
+    cells: [[i32; 6]; 6]
+    name: str
+}
+impl Copy for Board {}
+
+enum State {
+    Empty,
+    Play(Board, u8),
+    Pair { a: [i64; 20], b: [i64; 20] },
+    Small(i32),
+}
+impl Copy for State {}
+
+fn blank(name: str) -> Board = Board { cells: [[0; 6]; 6], name: name }
+
+fn put(b: own Board, i: usize, j: usize, v: i32) -> Board {
+    var out = b
+    out.cells[i][j] = v
+    out
+}
+
+fn total(b: Board) -> i32 {
+    var t = 0
+    for row in b.cells {
+        for x in row {
+            t += x
+        }
+    }
+    t
+}
+
+fn step(s: State, k: i32) -> State = match s {
+    Empty => State.Play(blank("new"), 1),
+    Play(b, n) if n < 4 => State.Play(put(b, n as usize, 2, k), n + 1),
+    Play(b, _) => State.Pair { a: [total(b) as i64; 20], b: [k as i64; 20] },
+    Pair { a, b } => State.Pair { a: b, b: a },
+    Small(x) => State.Small(x + k),
+}
+
+fn pick(c: bool, x: [i64; 20], y: [i64; 20]) -> [i64; 20] = if c { x } else { y }
+
+fn swap(x: inout [i64; 20], y: inout [i64; 20]) {
+    let t = x
+    x = y
+    y = t
+}
+
+// Its own argument and result are large, and it recurses.
+fn rotate(xs: own [i64; 20], n: u32) -> [i64; 20] {
+    if n == 0 {
+        return xs
+    }
+    var out = xs
+    var i: usize = 0
+    while i < 20 {
+        out[i] = xs[(i + 1) % 20]
+        i += 1
+    }
+    rotate(out, n - 1)
+}
+
+fn at(xs: own [i64; 20]) -> fn(usize) -> i64 = (i) => xs[i]
+fn table(f: fn(i64) -> [i64; 20], x: i64) -> i64 = f(x)[19] + f(x + 1)[0]
+
+fn describe(s: State) -> i64 = match s {
+    Empty => 0,
+    Play(b, n) => total(b) as i64 * 10 + n as i64,
+    Pair { a, b } => a[0] * 1000 + b[19],
+    Small(x) => x as i64,
+}
+
+fn main() -> ([i64; 7], Board, [i64; 20], (bool, bool, bool), i64, i64, [i64; 3], State) {
+    var s = State.Empty
+    var log = [0i64; 7]
+    var i: usize = 0
+    var k = 1
+    while i < 7 {
+        s = step(s, k)
+        log[i] = describe(s)
+        k = k * 2
+        i += 1
+    }
+    var up = [0i64; 20]
+    var v = 0i64
+    i = 0
+    while i < 20 {
+        up[i] = v
+        v += 1
+        i += 1
+    }
+    var same = up
+    same = same
+    var x = pick(true, up, [7; 20])
+    var y = pick(false, up, [7; 20])
+    swap(&x, &y)
+    let get = at(rotate(up, 23))
+    let grid = [[1u8; 40]; 40]
+    var other = grid
+    other[39][39] = 2
+    (log, put(blank("last"), 5, 0, -3), rotate(up, 3), (up == same, grid == other, x == y), get(0), table((v) => [v; 20], 5),
+     [x[3], y[3], y[19]], State.Play(blank("p"), 9))
+}

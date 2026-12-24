@@ -19,11 +19,14 @@ on which programs are outside the native subset. Sources of programs:
            whatever the frontend accepts and the backend supports must match
 
 Usage: tools/native_diff.py <pegasus> <pegasus-native> <runtime> [--mlir PEGASUS_MLIR]
-       [--intops N] [--floats N] [--strs N] [--places N] [--random N] [--seed S] [--mutated FILE] [--clang CLANG] [--keep DIR]
+       [--intops N] [--floats N] [--strs N] [--places N] [--large N] [--random N] [--seed S] [--mutated FILE] [--clang CLANG] [--keep DIR]
 """
 import argparse, glob, os, random, subprocess, sys, tempfile
 from decimal import Decimal
 
+# Every program here builds in a second or two; more means that some construct
+# makes LLVM's work explode again (CHANGELOG-PIR0.6f).
+BUILD_TIMEOUT = 90
 NO_MAIN = "has no `fn main()`"
 
 # The outcomes each kind of program may have; anything else fails the test,
@@ -32,7 +35,7 @@ NO_MAIN = "has no `fn main()`"
 #   run:     must match, except the programs of RUN_UNSUPPORTED, which may be
 #            outside the native subset (both backends refusing them).
 #   intops:  generated within the subset, must match.
-#   floats, strs, places: generated within the subset, must match.
+#   floats, strs, places, large: generated within the subset, must match.
 #   random:  generated within the subset; the interpreter's step limit may
 #            stop one (not language semantics, spec/native.md §5).
 #   mutated: programs `pegasus check` accepted may also be outside the
@@ -48,6 +51,7 @@ ALLOWED = {
     "floats": {"match"},
     "strs": {"match"},
     "places": {"match"},
+    "large": {"match"},
     "mutated": {"match", "unsupported", "step-limit", "no-main"},
 }
 
@@ -84,8 +88,12 @@ class Runner:
         results = {}
         for be in self.backends:
             exe = os.path.join(self.dir, f"prog{self.n}.{be}" + (".exe" if os.name == "nt" else ""))
-            b = subprocess.run([self.a.pegasus, "build", f"--backend={be}", path, exe], capture_output=True,
-                               encoding="utf-8", timeout=300, env=self.env)
+            try:
+                b = subprocess.run([self.a.pegasus, "build", f"--backend={be}", path, exe], capture_output=True,
+                                   encoding="utf-8", timeout=BUILD_TIMEOUT, env=self.env)
+            except subprocess.TimeoutExpired:
+                results[be] = ("MISMATCH", f"{be}: the build takes more than {BUILD_TIMEOUT} s")
+                continue
             if b.returncode != 0:
                 if "not supported by the native backend yet" in b.stderr:
                     results[be] = ("unsupported", b.stderr.strip())
@@ -312,6 +320,138 @@ def place_program(r):
             f"    let a = f(&g, q, [1, 0, 2], {arg()}, {arg()}, {arg()})\n    let b = f(&g, q, [2, 2, 1], 1, 2, 0)\n    (a, g, b)\n}}\n")
 
 
+def large_program(r):
+    """Random nested types (arrays, tuples, structs, enums) of every size
+    around the threshold for keeping values in memory: built, changed,
+    selected, swapped, captured, passed, returned, compared and printed."""
+    decls, structs, enums = [], [], []
+
+    def ty(d):
+        c = r.random()
+        if d == 0 or c < 0.2:
+            return r.choice(["i32", "i32", "u8", "i64", "bool", "f64", "str"])
+        if c < 0.55:
+            return f"[{ty(d - 1)}; {r.choice([1, 2, 3, 5, 9, 17, 30])}]"
+        if c < 0.75:
+            return "(" + ", ".join(ty(d - 1) for _ in range(r.randint(2, 4))) + ")"
+        return r.choice(structs + enums) if structs + enums else ty(d)
+
+    for k in range(r.randint(2, 4)):
+        if r.random() < 0.5:
+            fs = [ty(r.randint(0, 2)) for _ in range(r.randint(1, 5))]
+            name = f"S{k}"
+            decls.append((name, "struct", fs))
+            structs.append(name)
+        else:
+            vs = [[ty(r.randint(0, 2)) for _ in range(r.randint(0, 3))] for _ in range(r.randint(1, 4))]
+            name = f"E{k}"
+            decls.append((name, "enum", vs))
+            enums.append(name)
+    defs = {n: (k, x) for n, k, x in decls}
+
+    def split(s):
+        out, depth, cur = [], 0, ""
+        for ch in s:
+            depth += ch in "[(" 
+            depth -= ch in "])"
+            if ch == "," and depth == 0:
+                out.append(cur.strip())
+                cur = ""
+            else:
+                cur += ch
+        return out + [cur.strip()]
+
+    def val(t):
+        """An expression of type t, using the seed `z: i32`."""
+        if t in ("i32", "i64", "u8"):
+            n = str(r.randint(0, 200))
+            return f"(z +% {n})" if t == "i32" else f"((z as i64) +% {n})" if t == "i64" else f"{n}u8"
+        if t == "bool":
+            return r.choice(["true", "false", "(z > 3)"])
+        if t == "f64":
+            return r.choice(["0.5", "(z as f64)", "1e20"])
+        if t == "str":
+            return r.choice(['"a"', '""', '"long text"'])
+        if t[0] == "[":
+            i = t.rindex(";")
+            e, n = t[1:i], int(t[i + 1:-1])
+            return f"[{val(e)}; {n}]" if n > 5 or r.random() < 0.5 else "[" + ", ".join(val(e) for _ in range(n)) + "]"
+        if t[0] == "(":
+            return "(" + ", ".join(val(x) for x in split(t[1:-1])) + ")"
+        kind, x = defs[t]
+        if kind == "struct":
+            return f"{t} {{ " + ", ".join(f"f{i}: {val(f)}" for i, f in enumerate(x)) + " }"
+        k = r.randrange(len(x))
+        return f"{t}.V{k}" + ("(" + ", ".join(val(f) for f in x[k]) + ")" if x[k] else "")
+
+    def plain(t):  # `==` is defined
+        if t[0] == "[":
+            return plain(t[1:t.rindex(";")])
+        if t[0] == "(":
+            return all(plain(x) for x in split(t[1:-1]))
+        return t not in defs
+
+    def place(t, p, d=3):
+        """A random part of the place p of type t: (place, type)."""
+        if d == 0 or r.random() < 0.25:
+            return p, t
+        if t[0] == "[":
+            i = t.rindex(";")
+            n = int(t[i + 1:-1])
+            return place(t[1:i], f"{p}[{r.choice([str(r.randrange(n)), f'(k % {n})'])}]", d - 1)
+        if t[0] == "(":
+            xs = split(t[1:-1])
+            i = r.randrange(len(xs))
+            return (p, t) if ".0" in p[-3:] or ".1" in p[-3:] else place(xs[i], f"{p}.{i}", d - 1)
+        if t in defs and defs[t][0] == "struct":
+            i = r.randrange(len(defs[t][1]))
+            return place(defs[t][1][i], f"{p}.f{i}", d - 1)
+        return p, t
+
+    src = []
+    for n, k, x in decls:
+        if k == "struct":
+            src.append(f"struct {n} {{\n" + "".join(f"    f{i}: {f}\n" for i, f in enumerate(x)) + "}\n")
+        else:
+            src.append(f"enum {n} {{\n" + "".join(f"    V{i}" + (f"({', '.join(v)})" if v else "") + ",\n"
+                                                 for i, v in enumerate(x)) + "}\n")
+        src.append(f"impl Copy for {n} {{}}\n")
+    ts = [ty(3) for _ in range(2)] + [r.choice(structs + enums)]
+    body, result, rts = [], [], []
+    for i, t in enumerate(ts):
+        edits = []
+        for _ in range(r.randint(1, 4)):
+            q, qt = place(t, "out")
+            edits.append(f"    {q} = {r.choice([val(qt), place_of(r, place, t, qt) or val(qt)])}\n")
+        src.append(f"fn mk{i}(z: i32) -> {t} = {val(t)}\n"
+                   f"fn edit{i}(x: {t}, z: i32, k: usize) -> {t} {{\n    var out = x\n{''.join(edits)}    out\n}}\n"
+                   f"fn choose{i}(c: bool, x: {t}, y: own {t}) -> {t} = if c {{ x }} else {{ y }}\n"
+                   f"fn turn{i}(x: inout {t}, y: inout {t}) {{\n    let t = x\n    x = y\n    y = t\n}}\n"
+                   f"fn hold{i}(x: own {t}) -> fn(bool) -> {t} = (c) => if c {{ x }} else {{ mk{i}(9) }}\n"
+                   f"fn via{i}(f: fn({t}, i32) -> {t}, x: {t}) -> {t} = f(f(x, 1), 2)\n")
+        body.append(f"    var a{i} = mk{i}(1)\n    var b{i} = mk{i}(4)\n    var j{i} = 0\n    var k{i}: usize = 0\n"
+                    f"    while j{i} < {r.randint(1, 5)} {{\n        let next = edit{i}(a{i}, j{i}, k{i})\n        a{i} = b{i}\n"
+                    f"        b{i} = choose{i}(j{i} % 2 == 0, next, a{i})\n        j{i} += 1\n        k{i} += {r.randint(1, 7)}\n    }}\n"
+                    f"    turn{i}(&a{i}, &b{i})\n    a{i} = a{i}\n    let h{i} = hold{i}(b{i})\n"
+                    f"    let v{i} = via{i}((x, z) => edit{i}(x, z, 3), h{i}({r.choice(['true', 'false'])}))\n")
+        result += [f"a{i}", f"v{i}"]
+        rts += [t, t]
+        if plain(t):
+            result += [f"a{i} == b{i}", f"b{i} != h{i}(true)"]
+            rts += ["bool", "bool"]
+    src.append(f"fn main() -> ({', '.join(rts)}) {{\n{''.join(body)}    ({', '.join(result)})\n}}\n")
+    return "\n".join(src)
+
+
+def place_of(r, place, t, want):
+    """Another place of type `want` inside `out: t`, for a copy within it."""
+    for _ in range(12):
+        q, qt = place(t, "out")
+        if qt == want:
+            return q
+    return None
+
+
 class Gen:
     """Random well-typed programs in the native subset (one integer type T
     per program, `usize` loop counters)."""
@@ -482,6 +622,7 @@ def main():
     ap.add_argument("--floats", type=int, default=0)
     ap.add_argument("--strs", type=int, default=0)
     ap.add_argument("--places", type=int, default=0)
+    ap.add_argument("--large", type=int, default=0)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--clang", default="clang")
     ap.add_argument("--keep")
@@ -530,6 +671,12 @@ def main():
         open(p, "w", encoding="utf-8").write(src)
         st, d = run.compare(p)
         tally("places", st, d, f"plc{k}", src)
+    for k in range(a.large):
+        src = large_program(r)
+        p = os.path.join(work, f"lrg{k}.peg")
+        open(p, "w", encoding="utf-8").write(src)
+        st, d = run.compare(p)
+        tally("large", st, d, f"lrg{k}", src)
     for k in range(a.random):
         src = Gen(r).program()
         p = os.path.join(work, f"rand{k}.peg")

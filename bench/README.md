@@ -8,6 +8,45 @@ shared CI machines are too noisy to gate on.
 C is the yardstick, not an equal: Pegasus also checks overflow, bounds, shift
 amounts and call depth.
 
+## PIR0.6f, 2026-12-24 (large values in memory)
+
+Linux x86-64, 2 virtual CPUs (Intel Xeon 2.60 GHz), clang 18.1.3 (pinned),
+median of 9 runs. A shared virtual machine: treat differences below about 30 %
+as noise, in particular those between the two backends.
+
+| Program | Measures | C | direct | MLIR | build |
+|---|---|---|---|---|---|
+| closures | run-time chosen function values | 1.01 s | 0.98 s | 1.01 s | 0.1 s |
+| collatz | checked integers, branches | 0.31 s | 0.59 s | 0.70 s | 0.1 s |
+| div128 | 128-bit `/` and `%` | 0.06 s | **2.95 s** | **2.77 s** | 0.1 s |
+| enum_large | eight variants of eight words | 0.14 s | 0.19 s | 0.20 s | 0.1–0.2 s |
+| enum_small | bytecode loop over small enums | 0.30 s | 0.45 s | 0.39 s | 0.1 s |
+| fib | calls | 0.11 s | 0.38 s | 0.40 s | 0.1 s |
+| matmul | floats in nested arrays | 0.22 s | 0.24 s | 0.28 s | 0.1 s |
+| sieve | array elements, bounds checks | 0.11 s | 0.16 s | 0.17 s | 0.1 s |
+| strings | `match` on text | 1.09 s | 0.25 s | 0.24 s | 0.1 s |
+
+Compared with PIR0.6e, `sieve` builds in 0.1 s instead of 23 s, `matmul` in 0.1 s
+instead of 1.5–2.5 s, and `enum_large` runs about twice as fast. A program that
+passes a 4 096-element array by value compiled in 84–94 s and now takes 64 ms.
+
+**The threshold.** Values of more than 16 scalars live in memory. With the
+direct emitter, clang took at most 0.2 s for every program at every threshold
+tried from 0 to 128, so run time decides. Best of 3 runs, in ms:
+
+| Value passed around | 0 | 4 | 8 | 16 | 32 | 64 | 128 |
+|---|---|---|---|---|---|---|---|
+| enum of a struct of 4 words (9 scalars) | 21 | 22 | 21 | 42 | 39 | 31 | 27 |
+| enum of a struct of 8 words (17) | 18 | 14 | 15 | 20 | 33 | 70 | 52 |
+| enum of a struct of 16 words (33) | 19 | 17 | 15 | 18 | 15 | 145 | 73 |
+
+Values of 17 and more scalars are clearly faster in memory, smaller ones differ
+by less than the noise in most programs.
+
+What to do next, by measured cost: 128-bit division (MLIR-3), 30 to 50 times
+slower than compiler-rt; the call-depth check (NATIVE-11), three to five times on
+`fib`; the enum layout (NATIVE-7), about 1.4 times for large enums.
+
 ## PIR0.6e, 2026-12-23
 
 Linux x86-64, 2 virtual CPUs (Intel Xeon 2.60 GHz), clang 18.1.3 (pinned),
@@ -29,7 +68,7 @@ as noise, in particular those between the two backends.
 Before this version `matmul` and `sieve` did not finish within 60 s, and
 `enum_small` took 1.3–1.8 s: reading one element copied the whole array.
 
-What the numbers say, in order of weight:
+What these numbers said, in order of weight (1 is fixed in PIR0.6f):
 
 1. **Large values** (DEFERRED NATIVE-10). LLVM handles a large array *value* one
    element at a time. `[false; 8192]` alone costs 23 s of compile time, and

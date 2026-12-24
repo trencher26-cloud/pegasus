@@ -5,6 +5,8 @@
 // printed in the interpreter's format.
 #include "emit_llvm.hpp"
 
+#include "large.hpp"
+
 #include <cstring>
 #include <map>
 #include <set>
@@ -289,6 +291,81 @@ private:
     return vs[variant].fields;
   }
 
+  // ---- large values (large.hpp): operands that are pointers
+
+  std::map<std::string, bool> large_;
+  std::uint64_t leaves(const TypeP &t) {
+    std::uint64_t n = 0;
+    switch (t->kind) {
+    case Type::Str: return 2;
+    case Type::Tuple: case Type::Struct:
+      for (auto &f : fields(t)) n = leaves_add(n, leaves(f));
+      return n;
+    case Type::Array: return leaves_add(0, leaves(t->inner), t->len);
+    case Type::Enum: case Type::Fn:
+      n = 1;
+      for (auto &v : sum_of(t).variants)
+        for (auto &f : v.fields) n = leaves_add(n, leaves(f));
+      return n;
+    default: return 1;
+    }
+  }
+  bool large(const TypeP &t) {
+    switch (t->kind) {
+    case Type::Tuple: case Type::Struct: case Type::Array: case Type::Enum: case Type::Fn: break;
+    default: return false;
+    }
+    auto key = type_key(t);
+    auto it = large_.find(key);
+    if (it != large_.end()) return it->second;
+    ty(t);  // refuses types whose size has no bound
+    return large_[key] = leaves(t) > large_leaves();
+  }
+  // The type of an operand, argument or result.
+  std::string aty(const TypeP &t) { return large(t) ? "ptr" : ty(t); }
+
+  void copy(const std::string &to, const std::string &from, const TypeP &t) { emit(copy_text(to, from, t)); }
+  std::string copy_text(const std::string &to, const std::string &from, const TypeP &t) {
+    decls_.insert("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)");
+    return "call void @llvm.memcpy.p0.p0.i64(ptr " + to + ", ptr " + from + ", i64 ptrtoint (ptr getelementptr (" +
+           ty(t) + ", ptr null, i64 1) to i64), i1 false)";
+  }
+  // Read a value of type t at address p into `r`, a value's storage if large.
+  void read(const std::string &r, const std::string &p, const TypeP &t) {
+    if (large(t)) copy(r, p, t);
+    else emit(r + " = load " + ty(t) + ", ptr " + p);
+  }
+  void write(const std::string &p, const std::string &v, const TypeP &t) {
+    if (large(t)) copy(p, v, t);
+    else emit("store " + ty(t) + " " + v + ", ptr " + p);
+  }
+  std::string address(const std::string &v, const TypeP &t, const std::string &at) {
+    auto p = fresh();
+    emit(p + " = getelementptr inbounds " + ty(t) + ", ptr " + v + ", i32 0, i32 " + at);
+    return p;
+  }
+  // The part of the value v (of type t) at the constant indexes `at`, itself
+  // of type pt (null: a tag), named r. A large part of a large value is that
+  // value's memory: storage is never written again while the value is live,
+  // and the whole is live wherever the part is.
+  std::string part(const std::string &v, const TypeP &t, const std::vector<std::size_t> &at, const TypeP &pt,
+                   std::string r = "") {
+    if (r.empty()) r = fresh();
+    std::string idx;
+    for (auto k : at) idx += (idx.empty() ? "" : ", ") + std::string(large(t) ? "i32 " : "") + std::to_string(k);
+    if (!large(t)) {
+      emit(r + " = extractvalue " + ty(t) + " " + v + ", " + idx);
+      return r;
+    }
+    bool alias = pt && large(pt);
+    auto p = alias ? r : fresh();
+    emit(p + " = getelementptr inbounds " + ty(t) + ", ptr " + v + ", i32 0, " + idx);
+    if (!alias) emit(r + " = load " + (pt ? ty(pt) : std::string("i32")) + ", ptr " + p);
+    return r;
+  }
+  // Instructions whose large result is part of an operand, not new storage.
+  static bool aliases(Op op) { return op == Op::Extract || op == Op::ExtractIndex || op == Op::VariantField; }
+
   // Field types of a tuple or struct.
   std::vector<TypeP> fields(const TypeP &t) const {
     if (t->kind == Type::Tuple) return t->elems;
@@ -323,7 +400,7 @@ private:
   void start(const std::string &l) { x_->cur += l + ":\n"; }
   const TypeP &vty(u32 v) const { return x_->f->values.at(v); }
   const std::string &opnd(u32 v) const { return x_->op.at(v); }
-  std::string typed(u32 v) { return ty(vty(v)) + " " + opnd(v); }
+  std::string typed(u32 v) { return aty(vty(v)) + " " + opnd(v); }
 
   // Branch to a trap unless `ok` holds; the trap block runs `trap_call`.
   void check(const std::string &ok, const std::string &trap_call) {
@@ -749,30 +826,35 @@ private:
     const Sum &sum = sum_of(t);
     std::string nm = "@pg.call." + sum.id;
     if (!helper_names_.insert(nm).second) return nm;
-    std::string T = ty(t), R = ty(t->inner), params = T + " %f", args;
+    bool mem = large(t->inner);  // the result goes through a pointer
+    std::string R = mem ? "void" : ty(t->inner), params = (mem ? "ptr %ret, " : "") + aty(t) + " %f", args;
     for (std::size_t k = 0; k < t->elems.size(); ++k) {
-      params += ", " + ty(t->elems[k]) + " %x" + std::to_string(k);
-      args += ", " + ty(t->elems[k]) + " %x" + std::to_string(k);
+      params += ", " + aty(t->elems[k]) + " %x" + std::to_string(k);
+      args += ", " + aty(t->elems[k]) + " %x" + std::to_string(k);
     }
     std::string body = helper_body([&] {
-      emit("%tag = extractvalue " + T + " %f, 0");
+      part("%f", t, {0}, nullptr, "%tag");
       std::string sw = "switch i32 %tag, label %bad [";
       for (std::size_t k = 0; k < sum.variants.size(); ++k)
         sw += " i32 " + std::to_string(k) + ", label %case" + std::to_string(k);
       emit(sw + " ]");
       for (std::size_t k = 0; k < sum.variants.size(); ++k) {
         start("case" + std::to_string(k));
-        std::string all;
+        std::string all = mem ? ", ptr %ret" : "";
         auto &caps = sum.variants[k].fields;
         for (std::size_t j = 0; j < caps.size(); ++j) {
-          auto c = fresh();
-          emit(c + " = extractvalue " + T + " %f, " + std::to_string(k + 1) + ", " + std::to_string(j));
-          all += ", " + ty(caps[j]) + " " + c;
+          all += ", " + aty(caps[j]) + " " + part("%f", t, {k + 1, j}, caps[j]);
         }
         all += args;
-        auto r = fresh();
-        emit(r + " = call " + R + " " + fname(sum.variants[k].func) + "(" + (all.empty() ? "" : all.substr(2)) + ")");
-        emit("ret " + R + " " + r);
+        std::string call = "call " + R + " " + fname(sum.variants[k].func) + "(" + (all.empty() ? "" : all.substr(2)) + ")";
+        if (mem) {
+          emit(call);
+          emit("ret void");
+        } else {
+          auto r = fresh();
+          emit(r + " = " + call);
+          emit("ret " + R + " " + r);
+        }
       }
       start("bad");
       emit(trap_call("reached unreachable code (compiler bug)"));
@@ -792,6 +874,31 @@ private:
     body();
     x_ = saved;
     return fx.allocas + fx.cur;
+  }
+
+  // pg.fill.m<k>(ptr, element): fill an array with one value. Not inlined:
+  // LLVM would unroll the loops of nested fills and split the arrays into
+  // thousands of variables, which took it minutes.
+  std::string fill_helper(const TypeP &t) {
+    std::string nm = mem_name("fill", t);
+    if (!helper_names_.insert(nm).second) return nm;
+    std::string body = helper_body([&] {
+      emit("br label %head");
+      start("head");
+      emit("%k = phi i64 [ 0, %entry ], [ %k2, %body ]");
+      emit("%more = icmp ult i64 %k, " + std::to_string(t->len));
+      emit("br i1 %more, label %body, label %done");
+      start("body");
+      emit("%p = getelementptr inbounds " + ty(t) + ", ptr %to, i64 0, i64 %k");
+      write("%p", "%x", t->inner);
+      emit("%k2 = add i64 %k, 1");
+      emit("br label %head");
+      start("done");
+      emit("ret void");
+    });
+    helpers_ += "define internal void " + nm + "(ptr noalias nocapture %to, " +
+                (large(t->inner) ? "ptr noalias nocapture readonly" : ty(t->inner)) + " %x) noinline {\nentry:\n" + body + "}\n\n";
+    return nm;
   }
 
   // Equality of two values of an enum or function type: equal tags and, for the active
@@ -828,6 +935,78 @@ private:
       emit("ret i1 " + acc);
     });
     helpers_ += "define internal i1 " + nm + "(" + T + " %a, " + T + " %b) {\nentry:\n" + body + "}\n\n";
+    return nm;
+  }
+
+  // pg.eq.m<k>(ptr, ptr): equality of two large values. Elements are compared
+  // in a loop, and of an enum only the active variant.
+  std::map<std::string, std::string> mem_names_;
+  std::string mem_name(const char *what, const TypeP &t) {
+    auto it = mem_names_.try_emplace(type_key(t), std::to_string(mem_names_.size())).first;
+    return std::string("@pg.") + what + ".m" + it->second;
+  }
+  std::string mem_eq_helper(const TypeP &t) {
+    std::string nm = mem_name("eq", t);
+    if (!helper_names_.insert(nm).second) return nm;
+    std::string body = helper_body([&] {
+      auto all = [&](const std::vector<TypeP> &fs, const std::vector<std::size_t> &at) {
+        std::string acc = "true";
+        for (std::size_t k = 0; k < fs.size(); ++k) {
+          auto path = at;
+          path.push_back(k);
+          auto x = part("%a", t, path, fs[k]), y = part("%b", t, path, fs[k]);
+          auto e = equal(x, y, fs[k]);
+          auto n = fresh();
+          emit(n + " = and i1 " + acc + ", " + e);
+          acc = n;
+        }
+        emit("ret i1 " + acc);
+      };
+      if (t->kind == Type::Array) {
+        std::string T = ty(t);
+        emit("br label %head");
+        start("head");
+        emit("%k = phi i64 [ 0, %entry ], [ %k2, %next ]");
+        emit("%more = icmp ult i64 %k, " + std::to_string(t->len));
+        emit("br i1 %more, label %body, label %same");
+        start("body");
+        emit("%p = getelementptr inbounds " + T + ", ptr %a, i64 0, i64 %k");
+        emit("%q = getelementptr inbounds " + T + ", ptr %b, i64 0, i64 %k");
+        std::string x = "%p", y = "%q";
+        if (!large(t->inner)) {
+          x = fresh(), y = fresh();
+          read(x, "%p", t->inner);
+          read(y, "%q", t->inner);
+        }
+        auto e = equal(x, y, t->inner);
+        emit("br i1 " + e + ", label %next, label %differ");
+        start("next");
+        emit("%k2 = add i64 %k, 1");
+        emit("br label %head");
+        start("same");
+        emit("ret i1 true");
+      } else if (t->kind == Type::Enum || t->kind == Type::Fn) {
+        auto &vs = sum_of(t).variants;
+        part("%a", t, {0}, nullptr, "%ta");
+        part("%b", t, {0}, nullptr, "%tb");
+        emit("%tags = icmp eq i32 %ta, %tb");
+        emit("br i1 %tags, label %which, label %differ");
+        start("which");
+        std::string sw = "switch i32 %ta, label %differ [";
+        for (std::size_t k = 0; k < vs.size(); ++k) sw += " i32 " + std::to_string(k) + ", label %case" + std::to_string(k);
+        emit(sw + " ]");
+        for (std::size_t k = 0; k < vs.size(); ++k) {
+          start("case" + std::to_string(k));
+          all(vs[k].fields, {k + 1});
+        }
+      } else {
+        all(fields(t), {});
+        return;
+      }
+      start("differ");
+      emit("ret i1 false");
+    });
+    helpers_ += "define internal i1 " + nm + "(ptr nocapture readonly %a, ptr nocapture readonly %b) {\nentry:\n" + body + "}\n\n";
     return nm;
   }
 
@@ -883,6 +1062,11 @@ private:
 
   // Structural equality of two values of type t (an i1 operand).
   std::string equal(const std::string &a, const std::string &b, const TypeP &t) {
+    if (large(t)) {
+      auto r = fresh();
+      emit(r + " = call i1 " + mem_eq_helper(t) + "(ptr " + a + ", ptr " + b + ")");
+      return r;
+    }
     switch (t->kind) {
     case Type::Float: {
       auto r = fresh();
@@ -902,7 +1086,6 @@ private:
     case Type::Tuple: case Type::Struct: case Type::Array: {
       std::vector<TypeP> fs;
       if (t->kind == Type::Array) {
-        if (t->len > 1024) throw Unsupported("comparison of arrays longer than 1024 elements");
         fs.assign(t->len, t->inner);
       } else {
         fs = fields(t);
@@ -1040,10 +1223,27 @@ private:
     }
   }
 
+  // Build the large aggregate r of type t: elements at `at` + k.
+  void build_mem(const std::string &r, const TypeP &t, const std::vector<u32> &args, const std::string &at) {
+    for (std::size_t k = 0; k < args.size(); ++k)
+      write(address(r, t, at + std::to_string(k)), opnd(args[k]), vty(args[k]));
+  }
+
   std::string temp_alloca(const TypeP &t) {
     std::string a = "%a" + std::to_string(x_->tmp++);
     x_->allocas += "  " + a + " = alloca " + ty(t) + "\n";
     return a;
+  }
+
+  // Call f; `args` starts with ", ". A large result is written by the callee
+  // into this frame, which gives it storage even when it is not used.
+  void call(const Inst &i, const TypeP &ret, const std::string &f, const std::string &args) {
+    if (large(ret)) {
+      emit("call void " + f + "(ptr " + (i.has_result ? opnd(i.result) : temp_alloca(ret)) + args + ")");
+      return;
+    }
+    std::string c = "call " + ty(ret) + " " + f + "(" + (args.empty() ? "" : args.substr(2)) + ")";
+    emit(i.has_result ? opnd(i.result) + " = " + c : c);
   }
 
   void inst(const Inst &i) {
@@ -1064,12 +1264,12 @@ private:
       if (i.op == Op::Move)
         for (auto n : i.args) path.push_back(Proj{false, n});
       auto [p, t] = place(slot(i.a), f.slots[i.a], path);
-      emit(opnd(i.result) + " = load " + ty(t) + ", ptr " + p);
+      read(opnd(i.result), p, t);
       return;
     }
     case Op::Store: {
       auto [p, t] = place(slot(i.a), f.slots[i.a], i.path);
-      emit("store " + typed(i.b) + ", ptr " + p);
+      write(p, opnd(i.b), vty(i.b));
       return;
     }
     case Op::Drop:
@@ -1083,16 +1283,17 @@ private:
     }
     case Op::LoadRef: {
       auto [p, t] = place(opnd(i.a), deref(i.a), i.path);
-      emit(opnd(i.result) + " = load " + ty(t) + ", ptr " + p);
+      read(opnd(i.result), p, t);
       return;
     }
     case Op::StoreRef: {
       auto [p, t] = place(opnd(i.a), deref(i.a), i.path);
-      emit("store " + typed(i.b) + ", ptr " + p);
+      write(p, opnd(i.b), vty(i.b));
       return;
     }
     case Op::Tuple: case Op::Struct: case Op::Array: {
       if (i.args.empty()) return;  // zeroinitializer operand
+      if (large(rty())) return build_mem(opnd(i.result), rty(), i.args, "");
       std::vector<std::string> el;
       std::vector<TypeP> et;
       for (auto v : i.args) {
@@ -1105,62 +1306,49 @@ private:
     case Op::Repeat: {
       if (i.n == 0) return;
       const TypeP &t = rty();
-      if (i.n <= 64) {
+      if (!large(t) && i.n <= 64) {
         build(opnd(i.result), t, std::vector<std::string>(i.n, opnd(i.a)), std::vector<TypeP>(i.n, vty(i.a)));
         return;
       }
-      auto a = temp_alloca(t);
-      auto head = label(), body = label(), done = label();
-      std::string pre = label();
-      emit("br label %" + pre);
-      start(pre);
-      emit("br label %" + head);
-      start(head);
-      auto k = fresh(), k2 = fresh(), more = fresh(), p = fresh();
-      emit(k + " = phi i64 [ 0, %" + pre + " ], [ " + k2 + ", %" + body + " ]");
-      emit(more + " = icmp ult i64 " + k + ", " + std::to_string(i.n));
-      emit("br i1 " + more + ", label %" + body + ", label %" + done);
-      start(body);
-      emit(p + " = getelementptr inbounds " + ty(t) + ", ptr " + a + ", i64 0, i64 " + k);
-      emit("store " + typed(i.a) + ", ptr " + p);
-      emit(k2 + " = add i64 " + k + ", 1");
-      emit("br label %" + head);
-      start(done);
-      emit(opnd(i.result) + " = load " + ty(t) + ", ptr " + a);
+      auto a = large(t) ? opnd(i.result) : temp_alloca(t);
+      emit("call void " + fill_helper(t) + "(ptr " + a + ", " + typed(i.a) + ")");
+      if (!large(t)) emit(opnd(i.result) + " = load " + ty(t) + ", ptr " + a);
       return;
     }
     case Op::Extract:
-      emit(opnd(i.result) + " = extractvalue " + typed(i.a) + ", " + std::to_string(i.idx));
+      part(opnd(i.a), vty(i.a), {i.idx}, rty(), opnd(i.result));
       return;
     case Op::ExtractIndex: {
       const TypeP &t = array(vty(i.a));
-      auto a = temp_alloca(t);
-      emit("store " + typed(i.a) + ", ptr " + a);
+      std::string a = opnd(i.a);
+      if (!large(t)) {
+        a = temp_alloca(t);
+        emit("store " + typed(i.a) + ", ptr " + a);
+      }
       auto idx = index(i.b, t->len);
-      auto p = fresh();
+      bool alias = large(t->inner);  // only inside a large array
+      auto p = alias ? opnd(i.result) : fresh();
       emit(p + " = getelementptr inbounds " + ty(t) + ", ptr " + a + ", i64 0, i64 " + idx);
-      emit(opnd(i.result) + " = load " + ty(t->inner) + ", ptr " + p);
+      if (!alias) emit(opnd(i.result) + " = load " + ty(t->inner) + ", ptr " + p);
       return;
     }
     case Op::Call: {
       const Func &g = m_.funcs[i.a];
       std::string args;
-      for (std::size_t k = 0; k < i.args.size(); ++k) args += (k ? ", " : "") + typed(i.args[k]);
-      std::string call = "call " + ty(g.ret) + " " + fname(i.a) + "(" + args + ")";
-      emit(i.has_result ? opnd(i.result) + " = " + call : call);
+      for (auto v : i.args) args += ", " + typed(v);
+      call(i, g.ret, fname(i.a), args);
       return;
     }
     case Op::CallIndirect: {
       const TypeP &t = vty(i.a);
       if (t->kind != Type::Fn) inconsistent("indirect call of a non-function value");
-      std::string args = typed(i.a);
+      std::string args = ", " + typed(i.a);
       for (auto v : i.args) args += ", " + typed(v);
-      std::string call = "call " + ty(t->inner) + " " + call_helper(t) + "(" + args + ")";
-      emit(i.has_result ? opnd(i.result) + " = " + call : call);
+      call(i, t->inner, call_helper(t), args);
       return;
     }
     case Op::Variant: case Op::Closure: {
-      // The payloads of the other variants are zero, never undefined.
+      // In a small value the other payloads are zero, never undefined.
       const TypeP t = rty();
       u32 variant = i.b;
       if (i.op == Op::Closure) {
@@ -1169,6 +1357,10 @@ private:
       }
       auto &fs = payload(t, variant);
       if (fs.size() != i.args.size()) inconsistent("variant payload arity");
+      if (large(t)) {  // the other payloads stay undefined, and are never read
+        emit("store i32 " + std::to_string(variant) + ", ptr " + address(opnd(i.result), t, "0"));
+        return build_mem(opnd(i.result), t, i.args, std::to_string(variant + 1) + ", i32 ");
+      }
       std::string T = ty(t), acc = "zeroinitializer";
       for (std::size_t k = 0; k < i.args.size(); ++k) {
         auto n = fresh();
@@ -1181,17 +1373,15 @@ private:
     }
     case Op::Tag:
       if (vty(i.a)->kind != Type::Enum) inconsistent("tag of a non-enum");
-      emit(opnd(i.result) + " = extractvalue " + typed(i.a) + ", 0");
+      part(opnd(i.a), vty(i.a), {0}, nullptr, opnd(i.result));
       return;
     case Op::VariantField: {
       auto &fs = payload(vty(i.a), i.b);
       if (i.idx >= fs.size()) inconsistent("payload field out of range");
-      auto tag = fresh(), ok = fresh();
-      emit(tag + " = extractvalue " + typed(i.a) + ", 0");
+      auto tag = part(opnd(i.a), vty(i.a), {0}, nullptr), ok = fresh();
       emit(ok + " = icmp eq i32 " + tag + ", " + std::to_string(i.b));
       check(ok, trap_call("payload of the wrong variant (compiler bug)"));
-      emit(opnd(i.result) + " = extractvalue " + typed(i.a) + ", " + std::to_string(i.b + 1) + ", " +
-           std::to_string(i.idx));
+      part(opnd(i.a), vty(i.a), {std::size_t{i.b} + 1, i.idx}, fs[i.idx], opnd(i.result));
       return;
     }
     }
@@ -1205,8 +1395,32 @@ private:
     fx.op.assign(f.values.size(), "");
     // Operand text: block parameters and instruction results are named
     // %vN; integer and boolean constants and empty aggregates are literals.
+    // A large value is named by its storage %mN. A large block parameter
+    // also has a mailbox %gN: every edge fills the target's mailboxes, and the
+    // target copies them out, so that parameters may be permuted.
+    bool loops_to_entry = false;
     for (auto &b : f.blocks) {
-      for (auto p : b.params) fx.op.at(p) = "%v" + std::to_string(p);
+      if (b.term.kind == Term::Br || b.term.kind == Term::CondBr) loops_to_entry |= b.term.t.block == 0;
+      if (b.term.kind == Term::CondBr) loops_to_entry |= b.term.f.block == 0;
+    }
+    auto storage = [&](const char *name, u32 v) {
+      std::string s = name + std::to_string(v);
+      fx.allocas += "  " + s + " = alloca " + ty(f.values[v]) + "\n";
+      return s;
+    };
+    for (std::size_t bn = 0; bn < f.blocks.size(); ++bn) {
+      auto &b = f.blocks[bn];
+      for (std::size_t k = 0; k < b.params.size(); ++k) {
+        u32 p = b.params[k];
+        fx.op.at(p) = "%v" + std::to_string(p);
+        if (!large(f.values.at(p))) continue;
+        if (bn == 0 && !loops_to_entry) {
+          fx.op.at(p) = "%p" + std::to_string(k);  // the caller's storage
+        } else {
+          fx.op.at(p) = storage("%m", p);
+          storage("%g", p);
+        }
+      }
       for (auto &i : b.insts) {
         if (!i.has_result) continue;
         std::string &o = fx.op.at(i.result);
@@ -1220,6 +1434,7 @@ private:
         bool empty = ((i.op == Op::Tuple || i.op == Op::Struct || i.op == Op::Array) && i.args.empty()) ||
                      (i.op == Op::Repeat && i.n == 0);
         if (empty) o = "zeroinitializer";
+        else if (!aliases(i.op) && large(f.values.at(i.result))) o = storage("%m", i.result);
       }
     }
     // Every Br/CondBr edge goes through its own block, so that phi nodes
@@ -1234,7 +1449,11 @@ private:
       const Term &t = f.blocks[b].term;
       auto edge = [&](const Edge &e, int k) {
         std::string l = "bb" + std::to_string(b) + ".e" + std::to_string(k);
-        tramps += l + ":\n  br label %bb" + std::to_string(e.block) + "\n";
+        tramps += l + ":\n";
+        for (std::size_t j = 0; j < e.args.size(); ++j)
+          if (large(vty(e.args[j])))
+            tramps += "  " + copy_text("%g" + std::to_string(f.blocks[e.block].params.at(j)), opnd(e.args[j]), vty(e.args[j])) + "\n";
+        tramps += "  br label %bb" + std::to_string(e.block) + "\n";
         incoming[e.block].push_back({l, ""});
         in_args[e.block].push_back(e.args);
         return l;
@@ -1262,11 +1481,13 @@ private:
         break;
       }
       case Term::Ret: {
+        bool mem = large(f.ret);
+        if (mem) copy("%ret", opnd(t.v), f.ret);
         auto d = fresh(), d1 = fresh();
         emit(d + " = load i64, ptr @pg_rt_depth");
         emit(d1 + " = sub i64 " + d + ", 1");
         emit("store i64 " + d1 + ", ptr @pg_rt_depth");
-        emit("ret " + typed(t.v));
+        emit(mem ? "ret void" : "ret " + typed(t.v));
         break;
       }
       case Term::Trap: emit(trap_call(t.msg)); emit("unreachable"); break;
@@ -1278,8 +1499,13 @@ private:
       bodies[b] = fx.cur;
     }
     std::ostringstream o;
-    o << "define internal " << ty(f.ret) << " " << fname(fid) << "(";
-    for (std::size_t k = 0; k < f.params.size(); ++k) o << (k ? ", " : "") << ty(f.params[k]) << " %p" << k;
+    // Large arguments are read-only storage of the caller's, a large result
+    // goes to storage the caller provides.
+    std::string sig = large(f.ret) ? ", ptr noalias nocapture %ret" : "";
+    for (std::size_t k = 0; k < f.params.size(); ++k)
+      sig += ", " + (large(f.params[k]) ? "ptr noalias nocapture readonly" : ty(f.params[k])) + " %p" + std::to_string(k);
+    o << "define internal " << (large(f.ret) ? "void" : ty(f.ret)) << " " << fname(fid) << "("
+      << (sig.empty() ? "" : sig.substr(2));
     o << ") {\nentry:\n";
     for (std::size_t s = 0; s < f.slots.size(); ++s) o << "  %s" << s << " = alloca " << ty(f.slots[s]) << "\n";
     o << fx.allocas;
@@ -1288,6 +1514,10 @@ private:
     o << "  %depth1 = add i64 %depth, 1\n";
     o << "  store i64 %depth1, ptr @pg_rt_depth\n";
     o << "  %deep = icmp ugt i64 %depth1, " << kMaxDepth << "\n";
+    if (loops_to_entry)
+      for (std::size_t k = 0; k < f.blocks[0].params.size(); ++k)
+        if (u32 p = f.blocks[0].params[k]; large(f.values[p]))
+          o << "  " << copy_text("%g" + std::to_string(p), "%p" + std::to_string(k), f.values[p]) << "\n";
     o << "  br i1 %deep, label %overflow, label %bb0\n";
     o << "overflow:\n  call void @pg_rt_trap(ptr " << str("stack overflow (call depth limit reached)")
       << ")\n  unreachable\n";
@@ -1296,6 +1526,7 @@ private:
       const auto &params = f.blocks[b].params;
       for (std::size_t k = 0; k < params.size(); ++k) {
         u32 p = params[k];
+        if (large(f.values[p])) continue;
         o << "  %v" << p << " = phi " << ty(f.values[p]);
         bool first = true;
         if (b == 0) {
@@ -1308,6 +1539,8 @@ private:
         }
         o << "\n";
       }
+      for (u32 p : params)
+        if (fx.op.at(p)[1] == 'm') o << "  " << copy_text(fx.op.at(p), "%g" + std::to_string(p), f.values[p]) << "\n";
       o << bodies[b];
     }
     o << tramps << "}\n\n";
@@ -1319,6 +1552,10 @@ private:
 
   void print(const std::string &v, const TypeP &t) {
     auto s = [&](const std::string &text) { emit("call void @pg_rt_print_str(ptr " + str(text) + ")"); };
+    if (large(t) && t->kind == Type::Array) {
+      emit("call void " + array_show_helper(t) + "(ptr " + v + ")");
+      return;
+    }
     switch (t->kind) {
     case Type::Int: {
       auto [lo, hi] = halves(v, bits(t->ity), is_signed(t->ity));
@@ -1351,7 +1588,6 @@ private:
     case Type::Tuple: case Type::Array: case Type::Struct: {
       std::vector<TypeP> fs;
       if (t->kind == Type::Array) {
-        if (t->len > 4096) throw Unsupported("printing arrays longer than 4096 elements");
         fs.assign(t->len, t->inner);
       } else {
         fs = fields(t);
@@ -1361,29 +1597,56 @@ private:
       for (std::size_t k = 0; k < fs.size(); ++k) {
         if (k) s(", ");
         if (t->kind == Type::Struct) s(m_.structs[t->id].fields[k].first + ": ");
-        auto e = fresh();
-        emit(e + " = extractvalue " + ty(t) + " " + v + ", " + std::to_string(k));
-        print(e, fs[k]);
+        print(part(v, t, {k}, fs[k]), fs[k]);
       }
       s(t->kind == Type::Struct ? " }" : t->kind == Type::Tuple ? ")" : "]");
       return;
     }
     case Type::Enum: case Type::Fn:
-      emit("call void " + sum_show_helper(t) + "(" + ty(t) + " " + v + ")");
+      emit("call void " + sum_show_helper(t) + "(" + aty(t) + " " + v + ")");
       return;
     default: throw Unsupported("printing a result of this type");
     }
+  }
+
+  // pg.show.m<k>(ptr): prints a large array, element by element in a loop.
+  std::string array_show_helper(const TypeP &t) {
+    std::string nm = mem_name("show", t);
+    if (!helper_names_.insert(nm).second) return nm;
+    std::string body = helper_body([&] {
+      emit("call void @pg_rt_print_str(ptr " + str("[") + ")");
+      emit("br label %head");
+      start("head");
+      emit("%k = phi i64 [ 0, %entry ], [ %k2, %body ]");
+      emit("%more = icmp ult i64 %k, " + std::to_string(t->len));
+      emit("br i1 %more, label %body, label %done");
+      start("body");
+      emit("%first = icmp eq i64 %k, 0");
+      emit("%sep = select i1 %first, ptr " + str("") + ", ptr " + str(", "));
+      emit("call void @pg_rt_print_str(ptr %sep)");
+      emit("%p = getelementptr inbounds " + ty(t) + ", ptr %v, i64 0, i64 %k");
+      std::string e = "%p";
+      if (!large(t->inner)) read(e = fresh(), "%p", t->inner);
+      print(e, t->inner);
+      emit("%k2 = add i64 %k, 1");
+      emit("br label %head");
+      start("done");
+      emit("call void @pg_rt_print_str(ptr " + str("]") + ")");
+      emit("ret void");
+    });
+    helpers_ += "define internal void " + nm + "(ptr %v) {\nentry:\n" + body + "}\n\n";
+    return nm;
   }
 
   // Prints a function value, `<fn name>`, or an enum value: `Name` or `Name(field, ...)` for its variant.
   std::string sum_show_helper(const TypeP &t) {
     std::string nm = "@pg.show." + sum_of(t).id;
     if (!helper_names_.insert(nm).second) return nm;
-    std::string T = ty(t);
+    std::string T = aty(t);
     std::string body = helper_body([&] {
       auto s = [&](const std::string &text) { emit("call void @pg_rt_print_str(ptr " + str(text) + ")"); };
       auto &vs = sum_of(t).variants;
-      emit("%tag = extractvalue " + T + " %v, 0");
+      part("%v", t, {0}, nullptr, "%tag");
       std::string sw = "switch i32 %tag, label %bad [";
       for (std::size_t k = 0; k < vs.size(); ++k) sw += " i32 " + std::to_string(k) + ", label %case" + std::to_string(k);
       emit(sw + " ]");
@@ -1398,9 +1661,7 @@ private:
         s(vs[k].name + (fs.empty() ? "" : "("));
         for (std::size_t j = 0; j < fs.size(); ++j) {
           if (j) s(", ");
-          auto e = fresh();
-          emit(e + " = extractvalue " + T + " %v, " + std::to_string(k + 1) + ", " + std::to_string(j));
-          print(e, fs[j]);
+          print(part("%v", t, {k + 1, j}, fs[j]), fs[j]);
         }
         if (!fs.empty()) s(")");
         emit("ret void");
@@ -1420,11 +1681,13 @@ private:
     Fx fx;
     fx.f = &f;
     x_ = &fx;
-    std::string call = "call " + ty(f.ret) + " " + fname(m_.entry) + "()";
+    bool mem = large(f.ret);
+    if (mem) fx.allocas += "  %r = alloca " + ty(f.ret) + "\n";
+    std::string call = mem ? "call void " + fname(m_.entry) + "(ptr %r)" : "call " + ty(f.ret) + " " + fname(m_.entry) + "()";
     if (f.ret->is_unit()) {
       emit(call);
     } else {
-      emit("%r = " + call);
+      emit(mem ? call : "%r = " + call);
       print("%r", f.ret);
       emit("call void @pg_rt_print_str(ptr " + str("\n") + ")");
     }
