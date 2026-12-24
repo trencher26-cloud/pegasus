@@ -24,10 +24,25 @@
    through both paths of 1. Programs the frontend rejects, or that have no
    main, are skipped (counted); any other compiler failure fails the test.
 """
-import glob, os, subprocess, sys, tempfile
+import glob, os, re, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NO_MAIN = "has no `fn main()`"
+
+
+def late_alloca(ir):
+    """The first `alloca` that does not lead its function, if any: once such a
+    function is inlined, LLVM allocates the slot dynamically (PIR0.6h)."""
+    leading = True
+    for line in ir.splitlines():
+        if line.startswith("define "):
+            leading = True
+        elif " = alloca " in line:
+            if not leading:
+                return line.strip()
+        elif re.search(r"\b(br|call|switch|ret)\b", line):
+            leading = False
+    return None
 
 
 def main():
@@ -35,7 +50,7 @@ def main():
     mutated = sys.argv[sys.argv.index("--mutated") + 1] if "--mutated" in sys.argv else None
     work = tempfile.mkdtemp(prefix="pg-mlir-")
     bad = []
-    counts = {"corpus": 0, "mutated": 0, "no_main": [], "mutated_rejected": 0, "mutated_no_main": 0}
+    counts = {"corpus": 0, "slots": 0, "mutated": 0, "no_main": [], "mutated_rejected": 0, "mutated_no_main": 0}
     serial = [0]
 
     def path(ext):
@@ -82,6 +97,13 @@ def main():
                     bad.append(f"{name}: does not compile to PIRB (exit {r.returncode}): {r.stderr.strip()[-400:]}")
                 continue
             counts["corpus"] += roundtrip(name, pirb)
+            for be, cmd in (("pegasus-native", [native]), ("pegasus-mlir lower", [tool, "lower"])):
+                ll = path(".ll")
+                if run(cmd + [pirb, ll]).returncode == 0:
+                    counts["slots"] += 1
+                    late = late_alloca(open(ll, encoding="utf-8").read())
+                    if late:
+                        bad.append(f"{name}: {be}: a stack slot after the first branch or call: {late}")
 
     # 2. Structurally invalid modules.
     invalid = 0
@@ -150,6 +172,8 @@ def main():
                 continue
             counts["mutated"] += roundtrip(f"mutated #{k}", pirb)
 
+    if counts["slots"] < 60:
+        bad.append(f"only {counts['slots']} lowered modules checked for leading stack slots")
     for b in bad[:10]:
         print("FAIL " + b)
     print(f"corpus round trips: {counts['corpus']} (each also certified by pirb-verify, byte-identical)")

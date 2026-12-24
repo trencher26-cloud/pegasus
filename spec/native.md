@@ -125,11 +125,17 @@ it rounds the exact expansion itself, because C libraries round ties
 differently), `pg_rt_print_char` and `pg_rt_print_text` (escapes from a table generated from Rust's,
 kept in sync by `compiler/pir/tests/unicode_table.rs`), `pg_rt_pow`,
 `pg_rt_powi`, `pg_rt_powif`,
-the call-depth counter `pg_rt_depth`, and `pg_rt_run`, which runs the
-program on a thread with a 4 GiB reserved stack. Every function checks the
-depth counter against **100 000 frames**, the interpreter's limit, and traps
-with the same `stack overflow (call depth limit reached)` message one frame
-past it.
+and `pg_rt_run`, which runs the program on a thread with a 4 GiB reserved
+stack.
+
+**Call depth.** A call deeper than **100 000 frames**, the interpreter's limit,
+traps with the same `stack overflow (call depth limit reached)`, at exactly the
+same call. Every function receives its depth as its last argument (the entry's
+is 1) and passes one more to each function it calls, directly or through a
+function value. It compares the depth with the limit only if the limit can be
+reached there: a function that is neither on a cycle of the call graph nor
+called from one has a greatest depth known at compile time
+(`backend/src/call_depth.hpp`, one rule for both backends).
 
 ## 5. Differences from the interpreter
 

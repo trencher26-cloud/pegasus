@@ -5,6 +5,7 @@
 // printed in the interpreter's format.
 #include "emit_llvm.hpp"
 
+#include "call_depth.hpp"
 #include "large.hpp"
 
 #include <cstring>
@@ -85,9 +86,6 @@ const char *verb(BinOp op) {
   }
 }
 
-// The call-depth limit (the reference interpreter's `Limits::max_depth`).
-constexpr unsigned long kMaxDepth = 100000;
-
 class Emitter {
 public:
   explicit Emitter(const Module &m) : m_(m) {}
@@ -96,15 +94,16 @@ public:
     if (!m_.has_entry) throw Unsupported("the module has no entry function");
     reach(m_.entry);
     collect_functions();
+    collect_calls();
     std::string funcs;
     for (u32 f : order_) funcs += func(f);
     std::string wrapper = main_wrapper();
     std::ostringstream o;
     o << "; Pegasus native backend: PIRB " << 1 << "." << m_.minor << " -> LLVM IR (llvmorg-18.1.3)\n";
     o << "; ModuleID = 'pegasus'\n\n";
-    o << "declare void @pg_rt_trap(ptr) noreturn nounwind\n";
-    o << "declare void @pg_rt_trap_shift(i64, i64, ptr, i32) noreturn nounwind\n";
-    o << "declare void @pg_rt_trap_index(i64, i64, i64) noreturn nounwind\n";
+    o << "declare void @pg_rt_trap(ptr) cold noreturn nounwind\n";
+    o << "declare void @pg_rt_trap_shift(i64, i64, ptr, i32) cold noreturn nounwind\n";
+    o << "declare void @pg_rt_trap_index(i64, i64, i64) cold noreturn nounwind\n";
     o << "declare void @pg_rt_print_int(i64, i64, i32) nounwind\n";
     o << "declare void @pg_rt_print_str(ptr) nounwind\n";
     o << "declare void @pg_rt_print_float(double, i32) nounwind\n";
@@ -114,7 +113,6 @@ public:
     o << "declare double @pg_rt_powi(double, i32) nounwind\n";
     o << "declare float @pg_rt_powif(float, i32) nounwind\n";
     o << "declare void @pg_rt_run(ptr) nounwind\n";
-    o << "@pg_rt_depth = external global i64\n";
     for (auto &d : decls_) o << d << "\n";
     o << "\n" << globals_ << "\n" << helpers_ << funcs << wrapper;
     return o.str();
@@ -199,6 +197,23 @@ private:
           sum.variants.push_back(
               {g.name, std::vector<TypeP>(g.params.begin(), g.params.begin() + std::ptrdiff_t(i.args.size())), i.a});
         }
+  }
+  // Which functions compare their depth with the limit (call_depth.hpp).
+  std::set<u32> checks_depth_;
+  void collect_calls() {
+    std::map<u32, std::size_t> index;
+    for (u32 f : order_) index.emplace(f, index.size());
+    std::vector<std::vector<std::size_t>> calls(order_.size());
+    for (u32 f : order_)
+      for (auto &b : m_.funcs[f].blocks)
+        for (auto &i : b.insts) {
+          if (i.op == Op::Call) calls[index.at(f)].push_back(index.at(i.a));
+          if (i.op == Op::CallIndirect)
+            for (auto &v : fn_sum(m_.funcs[f].values.at(i.a)).variants) calls[index.at(f)].push_back(index.at(v.func));
+        }
+    auto check = must_check_depth(calls, index.at(m_.entry));
+    for (auto [f, k] : index)
+      if (check[k]) checks_depth_.insert(f);
   }
   Sum &fn_sum(const TypeP &t) {
     auto [it, fresh_one] = fn_sums_.try_emplace(type_key(t));
@@ -836,7 +851,7 @@ private:
   }
 
   // pg.call.fn<k>(value, args...): call the function a function value holds.
-  // The callee counts the call's depth, so this frame does not.
+  // The depth argument is the callee's: this frame does not count.
   std::string call_helper(const TypeP &t) {
     const Sum &sum = sum_of(t);
     std::string nm = "@pg.call." + sum.id;
@@ -847,6 +862,8 @@ private:
       params += ", " + aty(t->elems[k]) + " %x" + std::to_string(k);
       args += ", " + aty(t->elems[k]) + " %x" + std::to_string(k);
     }
+    params += ", i64 %depth";
+    args += ", i64 %depth";
     std::string body = helper_body([&] {
       part("%f", t, {0}, nullptr, "%tag");
       std::string sw = "switch i32 %tag, label %bad [";
@@ -1252,12 +1269,15 @@ private:
 
   // Call f; `args` starts with ", ". A large result is written by the callee
   // into this frame, which gives it storage even when it is not used.
-  void call(const Inst &i, const TypeP &ret, const std::string &f, const std::string &args) {
+  void call(const Inst &i, const TypeP &ret, const std::string &f, std::string args) {
+    auto d = fresh();
+    emit(d + " = add nuw nsw i64 %depth, 1");
+    args += ", i64 " + d;
     if (large(ret)) {
       emit("call void " + f + "(ptr " + (i.has_result ? opnd(i.result) : temp_alloca(ret)) + args + ")");
       return;
     }
-    std::string c = "call " + ty(ret) + " " + f + "(" + (args.empty() ? "" : args.substr(2)) + ")";
+    std::string c = "call " + ty(ret) + " " + f + "(" + args.substr(2) + ")";
     emit(i.has_result ? opnd(i.result) + " = " + c : c);
   }
 
@@ -1498,10 +1518,6 @@ private:
       case Term::Ret: {
         bool mem = large(f.ret);
         if (mem) copy("%ret", opnd(t.v), f.ret);
-        auto d = fresh(), d1 = fresh();
-        emit(d + " = load i64, ptr @pg_rt_depth");
-        emit(d1 + " = sub i64 " + d + ", 1");
-        emit("store i64 " + d1 + ", ptr @pg_rt_depth");
         emit(mem ? "ret void" : "ret " + typed(t.v));
         break;
       }
@@ -1519,23 +1535,23 @@ private:
     std::string sig = large(f.ret) ? ", ptr noalias nocapture %ret" : "";
     for (std::size_t k = 0; k < f.params.size(); ++k)
       sig += ", " + (large(f.params[k]) ? "ptr noalias nocapture readonly" : ty(f.params[k])) + " %p" + std::to_string(k);
-    o << "define internal " << (large(f.ret) ? "void" : ty(f.ret)) << " " << fname(fid) << "("
-      << (sig.empty() ? "" : sig.substr(2));
+    sig += ", i64 %depth";
+    o << "define internal " << (large(f.ret) ? "void" : ty(f.ret)) << " " << fname(fid) << "(" << sig.substr(2);
     o << ") {\nentry:\n";
     for (std::size_t s = 0; s < f.slots.size(); ++s) o << "  %s" << s << " = alloca " << ty(f.slots[s]) << "\n";
     o << fx.allocas;
-    // Call depth (spec/native.md §4): the interpreter's limit, same message.
-    o << "  %depth = load i64, ptr @pg_rt_depth\n";
-    o << "  %depth1 = add i64 %depth, 1\n";
-    o << "  store i64 %depth1, ptr @pg_rt_depth\n";
-    o << "  %deep = icmp ugt i64 %depth1, " << kMaxDepth << "\n";
     if (loops_to_entry)
       for (std::size_t k = 0; k < f.blocks[0].params.size(); ++k)
         if (u32 p = f.blocks[0].params[k]; large(f.values[p]))
           o << "  " << copy_text("%g" + std::to_string(p), "%p" + std::to_string(k), f.values[p]) << "\n";
-    o << "  br i1 %deep, label %overflow, label %bb0\n";
-    o << "overflow:\n  call void @pg_rt_trap(ptr " << str("stack overflow (call depth limit reached)")
-      << ")\n  unreachable\n";
+    // Call depth (spec/native.md §4): the interpreter's limit, same message.
+    if (checks_depth_.count(fid))
+      o << "  %deep = icmp ugt i64 %depth, " << kMaxDepth << "\n"
+        << "  br i1 %deep, label %overflow, label %bb0\n"
+        << "overflow:\n  call void @pg_rt_trap(ptr " << str("stack overflow (call depth limit reached)")
+        << ")\n  unreachable\n";
+    else
+      o << "  br label %bb0\n";
     for (std::size_t b = 0; b < f.blocks.size(); ++b) {
       o << "bb" << b << ":\n";
       const auto &params = f.blocks[b].params;
@@ -1698,7 +1714,7 @@ private:
     x_ = &fx;
     bool mem = large(f.ret);
     if (mem) fx.allocas += "  %r = alloca " + ty(f.ret) + "\n";
-    std::string call = mem ? "call void " + fname(m_.entry) + "(ptr %r)" : "call " + ty(f.ret) + " " + fname(m_.entry) + "()";
+    std::string call = mem ? "call void " + fname(m_.entry) + "(ptr %r, i64 1)" : "call " + ty(f.ret) + " " + fname(m_.entry) + "(i64 1)";
     if (f.ret->is_unit()) {
       emit(call);
     } else {

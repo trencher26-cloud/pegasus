@@ -151,7 +151,7 @@ and result printing (spec/native.md §3–§4). Steps:
    both backends refuse the same programs; nothing outside the subset
    reaches the conversion. Unreachable blocks are then erased: they cannot
    run, and MLIR's conversion driver only visits reachable blocks.
-3. Module-level declarations: the runtime functions and `pg_rt_depth`; the
+3. Module-level declarations: the runtime functions; the
    128-bit division, `**` and array-fill helpers (the direct emitter's,
    block for block); and the check helpers `pg.check`,
    `pg.check_index` and `pg.check_shift`.

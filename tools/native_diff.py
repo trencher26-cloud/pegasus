@@ -19,7 +19,7 @@ on which programs are outside the native subset. Sources of programs:
            whatever the frontend accepts and the backend supports must match
 
 Usage: tools/native_diff.py <pegasus> <pegasus-native> <runtime> [--mlir PEGASUS_MLIR]
-       [--intops N] [--floats N] [--strs N] [--places N] [--div128 N] [--large N] [--random N] [--seed S] [--mutated FILE] [--clang CLANG] [--keep DIR]
+       [--intops N] [--floats N] [--strs N] [--places N] [--div128 N] [--depth N] [--large N] [--random N] [--seed S] [--mutated FILE] [--clang CLANG] [--keep DIR]
 """
 import argparse, glob, os, random, subprocess, sys, tempfile
 from decimal import Decimal
@@ -35,7 +35,7 @@ NO_MAIN = "has no `fn main()`"
 #   run:     must match, except the programs of RUN_UNSUPPORTED, which may be
 #            outside the native subset (both backends refusing them).
 #   intops:  generated within the subset, must match.
-#   floats, strs, places, large, div128: generated within the subset, must match.
+#   floats, strs, places, large, div128, depth: generated within the subset, must match.
 #   random:  generated within the subset; the interpreter's step limit may
 #            stop one (not language semantics, spec/native.md §5).
 #   mutated: programs `pegasus check` accepted may also be outside the
@@ -52,6 +52,7 @@ ALLOWED = {
     "strs": {"match"},
     "places": {"match"},
     "div128": {"match"},
+    "depth": {"match"},
     "large": {"match"},
     "mutated": {"match", "unsupported", "step-limit", "no-main"},
 }
@@ -265,6 +266,51 @@ def str_program(r):
             f"        i += 1\n    }}\n    let k = keep({a[0]})\n"
             f"    ([rel({a[1]}, {a[2]}), rel(best, {a[3]}), rel({a[4]}, xs[{r.randint(0, n - 1)}])], codes, best, "
             f"mk({r.randint(0, 2)}, {a[5]}), ({a[1]}, 1) == ({a[2]}, 1), ({a[4]}, 1) != ({a[4]}, 1), k({r.choice(['true', 'false'])}))\n}}\n")
+
+
+def depth_program(r):
+    """Recursion that ends within a few frames of the call-depth limit, on
+    either side of it, through every kind of call: direct, mutual, by function
+    value, below plain functions and with plain functions below it."""
+    limit = 100000
+    above = r.randint(0, 3)  # plain functions between `main` and the recursion
+    below = r.randint(0, 3)  # plain functions called at its end
+    kind = r.choice(["self", "tail", "mutual", "value", "closure", "large", "twice"])
+    per = 2 if kind in ("mutual", "value", "closure") else 1  # frames per level
+    # main + above + recursion (levels n .. 0) + below, a few frames around the limit
+    n = (limit - 1 - above - below + r.randint(-3, 3)) // per - 1
+    src = ["fn low0(x: u64) -> u64 = x +% 7\n"]
+    src += [f"fn low{k}(x: u64) -> u64 = low{k - 1}(x) ^ {k}\n" for k in range(1, 4)]
+    end = f"low{below - 1}(acc)" if below else "acc"
+    plain = r.choice(["", "", " +% low0(n)", " +% low1(n)"])  # returns before the next level
+    step = f"acc *% 31 +% n{plain}"
+    if kind == "self":
+        src.append(f"fn rec(n: u64, acc: u64) -> u64 = if n == 0 {{ {end} }} else {{ rec(n - 1, {step}) +% 1 }}\n")
+    elif kind == "tail":
+        src.append(f"fn rec(n: u64, acc: u64) -> u64 = if n == 0 {{ {end} }} else {{ rec(n - 1, {step}) }}\n")
+    elif kind == "twice":
+        src.append(f"fn rec(n: u64, acc: u64) -> u64 {{\n    if n == 0 {{ return {end} }}\n    let a = rec(0, n)\n    rec(n - 1, {step} +% a)\n}}\n")
+    elif kind == "mutual":
+        src.append(f"fn rec(n: u64, acc: u64) -> u64 = if n == 0 {{ {end} }} else {{ other(n, {step}) }}\n"
+                   f"fn other(n: u64, acc: u64) -> u64 = rec(n - 1, acc ^ n) +% 3\n")
+    elif kind == "value":
+        src.append(f"fn via(f: fn(u64) -> u64, n: u64) -> u64 = f(n)\n"
+                   f"fn rec(n: u64, acc: u64) -> u64 = if n == 0 {{ {end} }} else {{ via(down, n) ^ acc }}\n"
+                   f"fn down(n: u64) -> u64 = rec1(n - 1)\nfn rec1(n: u64) -> u64 = rec(n, n)\n")
+        src[-1] = src[-1].replace("rec1(n - 1)\nfn rec1(n: u64) -> u64 = rec(n, n)", "rec(n - 1, n)")
+        n = (limit - 1 - above - below + r.randint(-4, 4)) // 3 - 1
+    elif kind == "closure":
+        src.append(f"fn rec(n: u64, acc: u64) -> u64 {{\n    if n == 0 {{ return {end} }}\n    let k = {step}\n"
+                   f"    let f = (m) => rec(m, k)\n    f(n - 1) ^ 5\n}}\n")
+    else:
+        src.append(f"fn rec(n: u64, acc: u64) -> u64 = walk(n, [acc; 20])[3]\n"
+                   f"fn walk(n: u64, xs: [u64; 20]) -> [u64; 20] {{\n    let acc = xs[(n % 20) as usize]\n"
+                   f"    if n == 0 {{ return [{end}; 20] }}\n    walk(n - 1, [{step}; 20])\n}}\n")
+        n -= 1
+    src.append("".join(f"fn top{k}(n: u64) -> u64 = {f'top{k - 1}(n)' if k else 'rec(n, 1)'}\n" for k in range(above)))
+    call = f"top{above - 1}({n})" if above else f"rec({n}, 1)"
+    src.append(f"fn main() -> (u64, u64) = (low2(5), {call})\n")
+    return "\n".join(src)
 
 
 def div_program(r):
@@ -658,6 +704,7 @@ def main():
     ap.add_argument("--strs", type=int, default=0)
     ap.add_argument("--places", type=int, default=0)
     ap.add_argument("--div128", type=int, default=0)
+    ap.add_argument("--depth", type=int, default=0)
     ap.add_argument("--large", type=int, default=0)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--clang", default="clang")
@@ -713,6 +760,12 @@ def main():
         open(p, "w", encoding="utf-8").write(src)
         st, d = run.compare(p)
         tally("div128", st, d, f"div{k}", src)
+    for k in range(a.depth):
+        src = depth_program(r)
+        p = os.path.join(work, f"dep{k}.peg")
+        open(p, "w", encoding="utf-8").write(src)
+        st, d = run.compare(p)
+        tally("depth", st, d, f"dep{k}", src)
     for k in range(a.large):
         src = large_program(r)
         p = os.path.join(work, f"lrg{k}.peg")

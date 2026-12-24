@@ -170,7 +170,7 @@ if(PEGASUS_BUILD_BACKEND)
   add_test(NAME native_differential
     COMMAND ${Python3_EXECUTABLE} tools/native_diff.py ${PEGASUS_EXE}
       $<TARGET_FILE:pegasus-native> $<TARGET_FILE:pegasus_rt> ${PEGASUS_DIFF_MLIR}
-      --clang ${PEGASUS_CLANG} --intops 300 --floats 150 --strs 100 --places 80 --div128 40 --large 60 --random 60 --seed 11
+      --clang ${PEGASUS_CLANG} --intops 300 --floats 150 --strs 100 --places 80 --div128 40 --depth 40 --large 60 --random 60 --seed 11
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   # The same with every aggregate kept in memory (spec/native.md §3): the
   # threshold changes speed, never meaning.
