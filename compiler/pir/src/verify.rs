@@ -386,11 +386,15 @@ fn inst_type(m: &Module, f: &Func, k: &InstKind) -> Result<Option<Type>, String>
                 UnOp::Neg => matches!(t, Type::Int(i) if i.signed()) || matches!(t, Type::Float(_)),
                 UnOp::Not => t == Type::Bool,
                 UnOp::BitNot => matches!(t, Type::Int(_)),
+                UnOp::Len => t == Type::Str,
             };
             if !ok {
                 return Err(format!("{op:?} is not defined on this operand type"));
             }
-            t
+            match op {
+                UnOp::Len => Type::Int(IntTy::Usize),
+                _ => t,
+            }
         }
         InstKind::Cmp { op, a, b } => {
             let (ta, tb) = (ty(*a)?, ty(*b)?);

@@ -12,7 +12,7 @@ use pegasus_sema::ty::{FloatTy, IntTy};
 
 pub const MAGIC: &[u8; 4] = b"PIRB";
 pub const VERSION_MAJOR: u16 = 1;
-pub const VERSION_MINOR: u16 = 0;
+pub const VERSION_MINOR: u16 = 1;
 /// Header flag: the module passed the PIR verifier when it was encoded.
 pub const FLAG_VERIFIED: u64 = 1;
 
@@ -489,7 +489,11 @@ fn parse(bytes: &[u8]) -> Result<Decoded, String> {
     }
     let (bytes, trailer) = bytes.split_at(bytes.len() - 4);
     let want = u32::from_le_bytes(trailer.try_into().unwrap());
-    let mut r = R { b: bytes, p: 0 };
+    let mut r = R {
+        b: bytes,
+        p: 0,
+        minor: 0,
+    };
     if r.take(4)? != MAGIC {
         return Err("not a PIRB file (bad magic)".into());
     }
@@ -500,6 +504,7 @@ fn parse(bytes: &[u8]) -> Result<Decoded, String> {
             "unsupported PIRB version {major}.{minor} (this reader: {VERSION_MAJOR}.{VERSION_MINOR})"
         ));
     }
+    r.minor = minor;
     if crc32(bytes) != want {
         return Err("checksum mismatch (corrupted PIRB file)".into());
     }
@@ -563,6 +568,8 @@ fn parse(bytes: &[u8]) -> Result<Decoded, String> {
 struct R<'a> {
     b: &'a [u8],
     p: usize,
+    /// The file's minor version: which tags it may use.
+    minor: u16,
 }
 
 impl R<'_> {
@@ -731,7 +738,11 @@ impl R<'_> {
                 b: self.id()?,
             },
             2 => InstKind::Un {
-                op: self.tagged(&[UnOp::Neg, UnOp::Not, UnOp::BitNot], "unary operator")?,
+                op: {
+                    let all = [UnOp::Neg, UnOp::Not, UnOp::BitNot, UnOp::Len];
+                    let known = if self.minor >= 1 { 4 } else { 3 };
+                    self.tagged(&all[..known], "unary operator")?
+                },
                 a: self.id()?,
             },
             3 => InstKind::Cmp {

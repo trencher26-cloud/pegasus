@@ -1,0 +1,56 @@
+//@ result: (5, 0, 6, 3, 2, (4, 3), true, 7, (3, 1), 12, (9, 0))
+// `x.len`: the elements of an array, the bytes of a `str` (spec/semantics.md §4.7).
+
+struct Row {
+    name: str
+    cells: [u8; 4]
+}
+
+struct Owner {
+    parts: [Row; 2]
+}
+
+fn longer(a: str, b: str) -> str = if a.len >= b.len { a } else { b }
+
+fn count<T, const N: usize>(xs: [T; N]) -> usize = xs.len
+
+fn pick(k: inout usize) -> [u8; 3] {
+    k += 1
+    [1, 2, 3]
+}
+
+fn sum(xs: [i32; 3]) -> i32
+    requires xs.len == 3
+{
+    var s = 0
+    for i in 0..xs.len { s += xs[i] }
+    s
+}
+
+fn main() -> (usize, usize, usize, usize, usize, (usize, usize), bool, i32, (usize, usize), usize, (usize, usize)) {
+    let grid = [[1, 2], [3, 4], [5, 6]]
+    let own = Owner { parts: [Row { name: "é漢x", cells: [0; 4] }, Row { name: "abc", cells: [1; 4] }] }
+    var k: usize = 0
+    let called = pick(&k).len
+    // Reading a length moves nothing: `own` is still usable below.
+    let cells = own.parts[1].cells.len
+    let name = own.parts[1].name.len
+    let f = (s: str) => s.len * 2
+    var t = "123456789"
+    let before = t.len
+    t = ""
+    let empty: [str; 0] = []
+    (
+        "hello".len,
+        empty.len,
+        own.parts[0].name.len,
+        grid.len,
+        count(grid[0]),
+        (cells, name),
+        longer("abc", "abcd") == "abcd" && longer("é", "ab") == "é",
+        sum([1, 2, 4]),
+        (called, k),
+        f("123456"),
+        (before, t.len),
+    )
+}

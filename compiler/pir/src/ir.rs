@@ -95,6 +95,8 @@ pub enum UnOp {
     Not,
     /// Bitwise not on integers.
     BitNot,
+    /// The length of a `str` in bytes, as `usize` (PIRB 1.1).
+    Len,
 }
 
 /// A place projection.

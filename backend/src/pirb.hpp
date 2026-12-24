@@ -57,9 +57,13 @@ struct Proj {
   u32 n;
 };
 
+// The format version written, and the highest minor version read.
+constexpr int kPirbMajor = 1;
+constexpr int kPirbMinor = 1;
+
 enum class BinOp : std::uint8_t { Add, Sub, Mul, Div, Rem, Pow, Shl, Shr, And, Or, Xor };
 enum class Ov : std::uint8_t { Trap, Wrap, Sat };
-enum class UnOp : std::uint8_t { Neg, Not, BitNot };
+enum class UnOp : std::uint8_t { Neg, Not, BitNot, Len };  // Len: PIRB 1.1
 enum class CmpOp : std::uint8_t { Eq, Ne, Lt, Le, Gt, Ge };
 
 struct Const {
@@ -145,7 +149,7 @@ struct EnumDef {
 };
 
 struct Module {
-  std::uint16_t minor = 0;
+  std::uint16_t minor = kPirbMinor;
   u64 flags = 0;
   bool has_entry = false;
   u32 entry = 0;
@@ -156,8 +160,6 @@ struct Module {
 
 // The PIRB version this code reads and writes (spec/pir-bridge.md §2); one
 // definition for the reader and the MLIR exporter.
-constexpr int kPirbMajor = 1;
-constexpr int kPirbMinor = 0;
 // Header flags: only the Rust frontend (bridge::encode / certify) writes
 // kFlagVerified; other producers write kFlagUnverified (spec/pir-bridge.md
 // §2.3), which every consumer refuses.

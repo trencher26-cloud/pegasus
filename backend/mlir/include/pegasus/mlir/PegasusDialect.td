@@ -116,7 +116,7 @@ def Pg_BinOp : Pg_Op<"bin"> {
   let hasVerifier = 1;
 }
 def Pg_UnOp : Pg_Op<"un"> {
-  let summary = "unary operation; kind neg|not|bitnot";
+  let summary = "unary operation; kind neg|not|bitnot|len";
   let arguments = (ins AnyType:$operand, StrAttr:$kind);
   let results = (outs AnyType:$result);
   let hasVerifier = 1;

@@ -361,6 +361,7 @@ impl<'m> Interp<'m> {
                 (UnOp::Neg, Val::F32(x)) => Val::F32(-x),
                 (UnOp::Not, Val::Bool(x)) => Val::Bool(!x),
                 (UnOp::BitNot, Val::Int(b, t)) => Val::Int(!b & mask(t), t),
+                (UnOp::Len, Val::Str(s)) => Val::Int(s.len() as u128, IntTy::Usize),
                 (o, x) => return Err(format!("invalid operand for {o:?}: {x:?}")),
             },
             InstKind::Cmp { op, a, b } => Val::Bool(cmp(*op, &self.get(*a), &self.get(*b))?),

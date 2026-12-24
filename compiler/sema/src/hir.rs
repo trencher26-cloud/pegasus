@@ -76,6 +76,8 @@ pub enum ExprKind {
         recv: Box<Expr>,
         index: usize,
     },
+    /// `x.len` of an array (elements) or a `str` (bytes), as `usize`.
+    Len(Box<Expr>),
     TupleField {
         recv: Box<Expr>,
         index: usize,

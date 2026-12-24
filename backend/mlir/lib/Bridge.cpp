@@ -33,7 +33,7 @@ namespace {
 
 const char *const kBin[] = {"add", "sub", "mul", "div", "rem", "pow", "shl", "shr", "and", "or", "xor"};
 const char *const kOv[] = {"trap", "wrap", "sat"};
-const char *const kUn[] = {"neg", "not", "bitnot"};
+const char *const kUn[] = {"neg", "not", "bitnot", "len"};
 const char *const kCmp[] = {"eq", "ne", "lt", "le", "gt", "ge"};
 
 std::string symName(const pir::Module &m, pir::u32 f) { return "f" + std::to_string(f) + "." + m.funcs[f].name; }

@@ -1047,7 +1047,9 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
             HE::Lit(_) | HE::Local(_) | HE::Const(_) => true,
             HE::Unary { expr, .. } | HE::Cast(expr) => Self::pure(expr),
             HE::Binary { lhs, rhs, .. } => Self::pure(lhs) && Self::pure(rhs),
-            HE::Field { recv, .. } | HE::TupleField { recv, .. } => Self::pure(recv),
+            HE::Field { recv, .. } | HE::TupleField { recv, .. } | HE::Len(recv) => {
+                Self::pure(recv)
+            }
             HE::Index { recv, index } => Self::pure(recv) && Self::pure(index),
             _ => false,
         }
@@ -1058,7 +1060,9 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
         match &e.kind {
             HE::Lit(_) | HE::Local(_) => true,
             HE::Cast(expr) => Self::total(expr),
-            HE::Field { recv, .. } | HE::TupleField { recv, .. } => Self::total(recv),
+            HE::Field { recv, .. } | HE::TupleField { recv, .. } | HE::Len(recv) => {
+                Self::total(recv)
+            }
             _ => false,
         }
     }
@@ -1549,6 +1553,20 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
                     ty,
                 ))
             }
+            HE::Len(recv) => match self.sty(&recv.ty) {
+                Type::Array(_, n) => {
+                    // The type gives the length; only what evaluating the
+                    // array does remains (a call, an index out of bounds).
+                    if !Self::total(recv) {
+                        self.borrow_arg(recv, false)?;
+                    }
+                    Some(self.konst(Const::Int(n as u128, IntTy::Usize)))
+                }
+                _ => {
+                    let a = self.expr(recv)?;
+                    Some(self.val(InstKind::Un { op: UnOp::Len, a }, ty))
+                }
+            },
             HE::Const(d) => {
                 let f = self.l.const_fn(*d);
                 Some(self.val(InstKind::Call { f, args: vec![] }, ty))

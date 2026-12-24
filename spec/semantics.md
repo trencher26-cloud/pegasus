@@ -180,6 +180,18 @@ and over arrays; other iterables need the stdlib Iterator (U015). `e?` on
 `Option` needs an `Option` return type; on `Result<T, E>`, a
 `Result<_, E>` return type (T080; no error conversion).
 
+### 4.7 Lengths
+
+`x.len` is a `usize`: the number of elements of an array, or the number of
+**bytes** of a `str` in UTF-8 (`"é".len` is 2). It is a read-only property, as
+in the Phase 0 examples (`a.len >= b.len`), not a method and not a place:
+`x.len()` is T051 (with a hint) and assigning to it is T061. Reading it moves
+nothing, so it is allowed on an array that is not Copy, but not on a value that
+was moved away (O001). `x` is evaluated as usual: `grid[i].len` checks `i`.
+
+A struct field named `len` and a trait method `len()` are unrelated and keep
+their meaning, also when the trait is implemented for `str` or an array.
+
 ## 5. Patterns
 
 Wildcard, bindings (`var x` mutable), literals, ranges (integers and

@@ -126,11 +126,13 @@ if(PEGASUS_BUILD_BACKEND)
     COMMAND ${PEGASUS_EXE} pirb ${CMAKE_SOURCE_DIR}/tests/run/compose.peg ${CMAKE_BINARY_DIR}/compose.pirb)
   add_test(NAME backend_abi_fixtures_bool_eq
     COMMAND ${PEGASUS_EXE} pirb ${CMAKE_SOURCE_DIR}/backend/tests/fixtures/bool_eq.peg ${CMAKE_BINARY_DIR}/bool_eq.pirb)
+  add_test(NAME backend_abi_fixtures_len
+    COMMAND ${PEGASUS_EXE} pirb ${CMAKE_SOURCE_DIR}/tests/native/len.peg ${CMAKE_BINARY_DIR}/len.pirb)
   add_test(NAME backend_abi
     COMMAND abi_test ${CMAKE_BINARY_DIR}/places.pirb ${CMAKE_BINARY_DIR}/compose.pirb
-      ${CMAKE_BINARY_DIR}/bool_eq.pirb)
+      ${CMAKE_BINARY_DIR}/bool_eq.pirb ${CMAKE_BINARY_DIR}/len.pirb)
   set_tests_properties(backend_abi PROPERTIES
-    DEPENDS "backend_abi_fixtures;backend_abi_fixtures_unsupported;backend_abi_fixtures_bool_eq")
+    DEPENDS "backend_abi_fixtures;backend_abi_fixtures_unsupported;backend_abi_fixtures_bool_eq;backend_abi_fixtures_len")
   add_test(NAME runtime_div128 COMMAND div128_test)
   # The MLIR dialect and PIRB importer (spec/mlir.md): on by default when
   # PEGASUS_LLVM_ROOT is the pinned package, which provides MLIR.

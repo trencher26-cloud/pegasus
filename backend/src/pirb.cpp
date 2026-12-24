@@ -18,6 +18,7 @@ namespace {
 struct Reader {
   const std::uint8_t *b;
   std::size_t n, p = 0;
+  int minor = 0;  // the file's minor version: which tags it may use
 
   [[noreturn]] void fail(const std::string &m) const {
     throw FormatError(m + " (at byte " + std::to_string(p) + ")");
@@ -163,7 +164,7 @@ struct Reader {
       i.ov = tagged<Ov>(3, "overflow mode");
       i.a = id(); i.b = id();
       break;
-    case Op::Un: i.uop = tagged<UnOp>(3, "unary operator"); i.a = id(); break;
+    case Op::Un: i.uop = tagged<UnOp>(minor >= 1 ? 4 : 3, "unary operator"); i.a = id(); break;
     case Op::Cmp: i.cop = tagged<CmpOp>(6, "comparison"); i.a = id(); i.b = id(); break;
     case Op::Cast: i.a = id(); i.to = ty(); break;
     case Op::Load: i.a = id(); i.path = path(); break;
@@ -311,6 +312,7 @@ Module decode(const std::uint8_t *data, std::size_t len) {
   if (major != kPirbMajor || minor > kPirbMinor)
     throw FormatError("unsupported PIRB version " + std::to_string(major) + "." + std::to_string(minor));
   if (crc32(data, len) != want) throw FormatError("checksum mismatch (corrupted PIRB file)");
+  r.minor = minor;
   Module m;
   m.minor = static_cast<std::uint16_t>(minor);
   m.flags = r.uleb();

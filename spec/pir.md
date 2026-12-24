@@ -62,6 +62,7 @@ deferred; see `DEFERRED.md` PIR-1.
 | `const T v` | constant (integers as two's-complement bit patterns) |
 | `op.mode T a, b` | integer/float arithmetic; `op` ∈ add sub mul div rem pow shl shr and or xor; `mode` ∈ `trap` (default), `wrap` (`+% -% *%`), `sat` (`+\| -\| *\|`) |
 | `neg / not / bitnot a` | negation (traps on the signed minimum), logical not, bitwise not |
+| `len a` | the bytes of a `str`, as `usize` (the length of an array is a constant) |
 | `cmp.op a, b` | comparison → `bool`; operands of one type; `eq`/`ne` on any type but functions, regions and references; `lt`/`le`/`gt`/`ge` only on integers, floats, `char` and `str` (not `bool`, spec/semantics.md §6) |
 | `cast a to T` | lossless conversion (sema guarantees losslessness) |
 | `load $s.path`, `store $s.path, v` | slot access; a path of `.field` and `[index]` steps; indices are bounds-checked |

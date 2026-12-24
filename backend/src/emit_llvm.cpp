@@ -1187,6 +1187,10 @@ private:
     const TypeP &t = vty(i.a);
     std::string r = opnd(i.result), a = opnd(i.a);
     switch (i.uop) {
+    case UnOp::Len:
+      if (t->kind != Type::Str) throw Unsupported("length of a non-string");
+      emit(r + " = extractvalue " + ty(t) + " " + a + ", 1");
+      return;
     case UnOp::Not: emit(r + " = xor i1 " + a + ", true"); return;
     case UnOp::BitNot: emit(r + " = xor " + ty(t) + " " + a + ", -1"); return;
     case UnOp::Neg: {
