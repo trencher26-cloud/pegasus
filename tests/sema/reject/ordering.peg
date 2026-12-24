@@ -1,0 +1,62 @@
+// `<`, `>`, `<=` and `>=` need `Ord`, which a type gets only by asking for it.
+struct Plain {
+    x: i32
+}
+impl Eq for Plain {}
+impl Ord for Plain2 {} // error: T068
+struct Plain2 {
+    x: i32
+}
+
+struct Price {
+    v: f64
+}
+impl Eq for Price {}
+impl Ord for Price {} // error: T066
+struct Flag {
+    on: bool
+}
+impl Eq for Flag {}
+impl Ord for Flag {} // error: T066
+enum Either {
+    Left(Plain),
+    Right,
+}
+impl Eq for Either {}
+impl Ord for Either {} // error: T066
+impl Ord for i32 {} // error: T066
+
+// An `eq` of its own needs a `cmp` that agrees with it.
+struct Id {
+    n: i32
+    note: str
+}
+impl Eq for Id {
+    fn eq(self, other: Self) -> bool = self.n == other.n
+}
+impl Ord for Id {} // error: T067
+
+struct Generic<T> {
+    v: T
+}
+impl<T> Eq for Generic<T> {
+    fn eq(self, other: Self) -> bool = true
+}
+impl<T: Ord> Ord for Generic<T> {
+    fn cmp(self, other: Self) -> Ordering = self.v.cmp(other.v)
+}
+
+fn unbound<T: Eq>(a: T, b: T) -> bool = a < b // error: T003
+fn needs<T: Ord>(a: T) {}
+
+fn errors(p: Plain, f: fn(i32) -> i32) {
+    let a = p < p // error: T003
+    let b = (1.0, 2) < (2.0, 1) // error: T003
+    let c = Generic { v: 1 } <= Generic { v: 1 }
+    let d = Generic { v: 1.0 } > Generic { v: 1.0 } // error: T003
+    let e = f >= f // error: T003
+    let g = [true] < [false] // error: T003
+    needs(1.0) // error: T064
+    let h = 1.0f64.cmp(2.0) // error: T051
+    let i = 1.0 < 2.0
+}

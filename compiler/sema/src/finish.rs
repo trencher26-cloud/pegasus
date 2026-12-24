@@ -54,10 +54,18 @@ impl<'s, 'a> Cx<'s, 'a> {
             if a.has_error() || b.has_error() {
                 continue;
             }
-            if d.kind == OpCheck::Eq {
+            // Floats have `<` but no `Ord`; the bounds of a range are integers.
+            let tr = match d.kind {
+                OpCheck::Eq => Some(self.s.eq_trait),
+                OpCheck::Ord if d.op != ".." && !matches!(a, Ty::Float(_)) => {
+                    Some(self.s.ord_trait)
+                }
+                _ => None,
+            };
+            if let Some(tr) = tr {
                 let bounds = self.bounds.clone();
-                if let Some(gap) = self.s.eq_gap(&bounds, &a) {
-                    let why = self.s.eq_advice(&gap);
+                if let Some(gap) = self.s.comparison_gap(tr, &bounds, &a) {
+                    let why = self.s.comparison_advice(tr, &gap);
                     self.err("T003", d.span, format!("`{}`: {why}", d.op));
                 }
                 continue;
@@ -167,10 +175,9 @@ fn op_problem(kind: OpCheck, op: &str, a: &Ty, b: &Ty) -> Option<String> {
     }
     Some(match kind {
         OpCheck::Neg if uint(a) => "cannot negate a value of unsigned type `{a}`".into(),
-        OpCheck::Not if int(a) => "`!` is logical NOT and needs `bool`, found `{a}` (use `~` for bitwise NOT)".into(),
-        OpCheck::Ord if matches!(a, Ty::Adt(..)) => format!(
-            "operator `{op}` is not defined for `{{a}}` (comparison traits come with the standard library)"
-        ),
+        OpCheck::Not if int(a) => {
+            "`!` is logical NOT and needs `bool`, found `{a}` (use `~` for bitwise NOT)".into()
+        }
         _ => format!("operator `{op}` cannot be applied to `{{a}}`"),
     })
 }

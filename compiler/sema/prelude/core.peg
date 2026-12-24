@@ -42,3 +42,29 @@ pub trait Eq {
 
 impl<T: Eq> Eq for Option<T> {}
 impl<T: Eq, E: Eq> Eq for Result<T, E> {}
+
+/// The result of comparing two values: the first is less than, equal to or
+/// greater than the second.
+pub enum Ordering {
+    Less,
+    Equal,
+    Greater,
+}
+impl Copy for Ordering {}
+impl Eq for Ordering {}
+
+/// A total order: what `<`, `<=`, `>` and `>=` mean for a type
+/// (spec/semantics.md §4.10).
+///
+/// An empty impl requests structural ordering: the fields in declaration order,
+/// the first difference decides; enums by the position of the variant first. An
+/// impl that supplies `cmp` defines a custom order, which must agree with `==`:
+/// `Equal` exactly for values that are equal. All four operators follow `cmp`.
+pub trait Ord: Eq {
+    // A placeholder: the compiler supplies the structural comparison for a type
+    // whose impl is empty and never compiles this body.
+    fn cmp(self, other: Self) -> Ordering = self.cmp(other)
+}
+
+impl<T: Ord> Ord for Option<T> {}
+impl<T: Ord, E: Ord> Ord for Result<T, E> {}
