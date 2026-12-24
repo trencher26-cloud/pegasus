@@ -33,7 +33,7 @@ native backend yet: …") — never translated approximately.
 | Supported | Not yet (refused) |
 |---|---|
 | all integer types (`isize`/`usize` are 64-bit), `f32`, `f64`, `bool`, `char`, `str`, tuples (unit included), structs, enums, arrays, function values `fn(A) -> R`, references `&T` / `&var T` | `f16`, `bf16` (the interpreter does not implement them either), closures that capture function values of their own type (below), raw pointers, regions |
-| constants, all binary and unary integer operations with trap / wrap / sat modes, `**`, shifts, comparisons (structural equality on tuples, structs, enums and arrays), `len` of a `str`, `conv` between number types, float arithmetic, comparisons and `**`, all lossless casts | `extern` calls |
+| constants, all binary and unary integer operations with trap / wrap / sat modes, `**`, shifts, comparisons (structural equality on tuples, structs, enums and arrays), `len` of a `str`, `conv` between number types, `print`, float arithmetic, comparisons and `**`, all lossless casts | `extern` calls |
 | slots, `load`/`store`/`move`/`drop` with field and (bounds-checked) index paths; `borrow`, reborrow, `load`/`store` through references | |
 | aggregates, `repeat`, `extract`, `extract_index`; `variant`, `tag`, `variant_field`; `closure`, `call_indirect`; direct calls; `br`, `cond_br`, `switch`, `ret`, `trap`, `unreachable` | |
 
@@ -128,6 +128,12 @@ kept in sync by `compiler/pir/tests/unicode_table.rs`), `pg_rt_pow`,
 `pg_rt_powi`, `pg_rt_powif`,
 and `pg_rt_run`, which runs the program on a thread with a 4 GiB reserved
 stack.
+
+**Output.** `print` calls `pg_rt_write_str` or `pg_rt_write_char` (the bytes as
+they are) or the printing functions above, then `pg_rt_end_line`, which traps if
+standard output has failed. The end of the program flushes and checks once more.
+A trap flushes first. `SIGPIPE` is ignored, so that a closed pipe is the same
+trap as in the interpreter instead of a silent end.
 
 **Call depth.** A call deeper than **100 000 frames**, the interpreter's limit,
 traps with the same `stack overflow (call depth limit reached)`, at exactly the

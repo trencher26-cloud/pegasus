@@ -94,7 +94,7 @@ struct W {
     case Op::Repeat: u(i.a); u(i.n); break;
     case Op::Extract: u(i.a); u(i.idx); break;
     case Op::ExtractIndex: u(i.a); u(i.b); break;
-    case Op::Tag: u(i.a); break;
+    case Op::Tag: case Op::Print: u(i.a); break;
     case Op::VariantField: u(i.a); u(i.b); u(i.idx); break;
     case Op::Call: case Op::CallIndirect: case Op::Closure: u(i.a); ids(i.args); break;
     case Op::Move: u(i.a); ids(i.args); break;
@@ -142,9 +142,9 @@ bool encodeUnverified(const Module &m, std::vector<std::uint8_t> &out, std::stri
   for (auto &f : m.funcs)
     for (auto &b : f.blocks)
       for (auto &i : b.insts) {
-        int needs = i.op == Op::Conv ? 2 : i.op == Op::Un && i.uop == UnOp::Len ? 1 : 0;
+        int needs = i.op == Op::Print ? 3 : i.op == Op::Conv ? 2 : i.op == Op::Un && i.uop == UnOp::Len ? 1 : 0;
         if (m.minor < needs) {
-          error = std::string(needs == 2 ? "`conv`" : "unary `len`") + " needs PIRB 1." + std::to_string(needs) +
+          error = std::string(needs == 3 ? "`print`" : needs == 2 ? "`conv`" : "unary `len`") + " needs PIRB 1." + std::to_string(needs) +
                   ", the module says 1." + std::to_string(m.minor);
           return false;
         }

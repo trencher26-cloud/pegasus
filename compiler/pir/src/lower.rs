@@ -11,7 +11,7 @@ use pegasus_sema::items::{AdtKind, Sema, VariantShape};
 use pegasus_sema::lit::Lit;
 use pegasus_sema::source::FileId;
 use pegasus_sema::ty::{ConstVal, FloatTy, IntTy, Ty};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug)]
 pub struct LowerErr {
@@ -76,7 +76,7 @@ pub fn lower_package(s: &mut Sema) -> (Module, HashMap<DefId, FuncId>, Vec<Lower
         l.s.bodies
             .keys()
             .copied()
-            .filter(|&d| l.s.def(d).kind == DefKind::Fn && l.s.def(d).file != 0)
+            .filter(|&d| l.s.def(d).kind == DefKind::Fn && !l.s.t.is_builtin_file(l.s.def(d).file))
             .collect();
     let mut roots: Vec<DefId> = candidates
         .into_iter()
@@ -94,6 +94,7 @@ pub fn lower_package(s: &mut Sema) -> (Module, HashMap<DefId, FuncId>, Vec<Lower
             Job::Const(fid, d) => l.lower_const(fid, d),
         }
     }
+    l.consts_do_not_print();
     (l.m, root_ids, l.errs)
 }
 
@@ -531,6 +532,10 @@ impl<'s, 'a> Lowerer<'s, 'a> {
                 None,
             );
         }
+        if fx.l.s.print == d {
+            let a = entry_params[0];
+            fx.emit(InstKind::Print { a }, None);
+        }
         fx.ensures = body.ensures.clone();
         fx.result_local = body.result_local;
         for r in &body.requires {
@@ -552,6 +557,45 @@ impl<'s, 'a> Lowerer<'s, 'a> {
         slot.slot_names = f.slot_names;
         slot.values = f.values;
         slot.blocks = f.blocks;
+    }
+
+    /// A constant is evaluated again at every use (DEFERRED PIR-8), so its
+    /// initializer must not have an effect a program can see: L004 if it can
+    /// reach a `print`, through any call or function value it makes.
+    fn consts_do_not_print(&mut self) {
+        let mut consts: Vec<(DefId, FuncId)> = self.consts.iter().map(|(&d, &f)| (d, f)).collect();
+        consts.sort();
+        for (d, f) in consts {
+            let mut seen = HashSet::from([f]);
+            let mut work = vec![f];
+            let mut prints = false;
+            while let Some(f) = work.pop() {
+                for b in &self.m.funcs[f as usize].blocks {
+                    for i in &b.insts {
+                        let callee = match &i.kind {
+                            InstKind::Call { f, .. } | InstKind::Closure { f, .. } => *f,
+                            k => {
+                                prints |= matches!(k, InstKind::Print { .. });
+                                continue;
+                            }
+                        };
+                        if seen.insert(callee) {
+                            work.push(callee);
+                        }
+                    }
+                }
+            }
+            if prints {
+                let (file, span) = (self.s.def(d).file, self.s.def(d).span);
+                let name = self.s.def(d).name.clone();
+                self.err(
+                    "L004",
+                    file,
+                    span,
+                    format!("the initializer of the constant `{name}` prints; a constant is only a value"),
+                );
+            }
+        }
     }
 
     fn lower_const(&mut self, fid: FuncId, d: DefId) {

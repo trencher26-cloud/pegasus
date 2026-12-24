@@ -1,0 +1,31 @@
+// The Pegasus standard library (spec/semantics.md §8). A built-in package:
+// `use std.io` works in every program, unless the program has its own item
+// named `std`.
+
+/// Input and output.
+pub mod io {
+    // What `print` can print. Private, so that programs cannot add types to
+    // it: printing user types waits for the design of formatting.
+    trait Printable {}
+    impl Printable for str {}
+    impl Printable for bool {}
+    impl Printable for char {}
+    impl Printable for i8 {}
+    impl Printable for i16 {}
+    impl Printable for i32 {}
+    impl Printable for i64 {}
+    impl Printable for i128 {}
+    impl Printable for isize {}
+    impl Printable for u8 {}
+    impl Printable for u16 {}
+    impl Printable for u32 {}
+    impl Printable for u64 {}
+    impl Printable for u128 {}
+    impl Printable for usize {}
+    impl Printable for f32 {}
+    impl Printable for f64 {}
+
+    // The compiler supplies the body (PIR `print`).
+    /// Write `value` and a line break to standard output.
+    pub fn print<T: Printable>(value: T) {}
+}

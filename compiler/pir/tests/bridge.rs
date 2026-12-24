@@ -100,7 +100,7 @@ fn header_layout() {
 
 #[test]
 fn a_tag_needs_the_minor_version_that_added_it() {
-    // Unary `len` came with PIRB 1.1 and `conv` with 1.2: a file that states an
+    // Unary `len` came with PIRB 1.1, `conv` with 1.2 and `print` with 1.3: a file that states an
     // older version cannot use them, and is still read if it does not.
     let len = InstKind::Un {
         op: UnOp::Len,
@@ -115,6 +115,7 @@ fn a_tag_needs_the_minor_version_that_added_it() {
         (InstKind::Tuple(vec![]), Type::unit(), 0),
         (len, size.clone(), 1),
         (conv, Type::Int(IntTy::U8), 2),
+        (InstKind::Print { a: 0 }, Type::Str, 3),
     ] {
         let konst = |r, c| Inst {
             result: Some(r),
@@ -124,10 +125,12 @@ fn a_tag_needs_the_minor_version_that_added_it() {
             konst(0, Const::Str("abc".into())),
             konst(1, Const::Int(300, IntTy::Usize)),
             Inst {
-                result: Some(2),
+                // `print` has no result: return the text instead.
+                result: (since != 3).then_some(2),
                 kind,
             },
         ];
+        let ret = if since == 3 { 0 } else { 2 };
         let m = Module {
             structs: vec![],
             enums: vec![],
@@ -140,10 +143,14 @@ fn a_tag_needs_the_minor_version_that_added_it() {
                 slot_names: vec![],
                 blocks: vec![Block {
                     params: vec![],
-                    term: Term::Ret(2),
+                    term: Term::Ret(ret),
                     insts,
                 }],
-                values: vec![Type::Str, size.clone(), ty],
+                values: if since == 3 {
+                    vec![Type::Str, size.clone()]
+                } else {
+                    vec![Type::Str, size.clone(), ty]
+                },
             }],
         };
         let new = encode(&m, Some(0)).unwrap();
@@ -154,7 +161,7 @@ fn a_tag_needs_the_minor_version_that_added_it() {
             match decode(&b) {
                 Ok(d) => assert!(minor >= since && d.minor == minor && d.module == m),
                 Err(e) => assert!(
-                    minor < since && (e.contains("unary operator") || e.contains("tag 25")),
+                    minor < since && (e.contains("unary operator") || e.contains("tag 2")),
                     "{e}"
                 ),
             }

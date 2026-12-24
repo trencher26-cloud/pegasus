@@ -59,7 +59,7 @@ struct Proj {
 
 // The format version written, and the highest minor version read.
 constexpr int kPirbMajor = 1;
-constexpr int kPirbMinor = 2;
+constexpr int kPirbMinor = 3;
 
 enum class BinOp : std::uint8_t { Add, Sub, Mul, Div, Rem, Pow, Shl, Shr, And, Or, Xor };
 enum class Ov : std::uint8_t { Trap, Wrap, Sat };
@@ -82,7 +82,8 @@ enum class Op : std::uint8_t {
   Const, Bin, Un, Cmp, Cast, Load, Store, Tuple, Struct, Variant, Array, Repeat, Extract,
   ExtractIndex, Tag, VariantField, Call, CallIndirect, Closure, Move, Drop, Borrow, BorrowRef,
   LoadRef, StoreRef,
-  Conv  // PIRB 1.2
+  Conv,  // PIRB 1.2
+  Print  // PIRB 1.3
 };
 
 struct Inst {
@@ -94,7 +95,7 @@ struct Inst {
   Ov ov{};                 // Bin
   UnOp uop{};              // Un
   CmpOp cop{};             // Cmp
-  u32 a = 0, b = 0;        // operands: Bin/Cmp (a, b); Un/Cast/Conv/Extract*/Tag/Repeat (a = v)
+  u32 a = 0, b = 0;        // operands: Bin/Cmp (a, b); Un/Cast/Conv/Print/Extract*/Tag/Repeat (a = v)
                            // ExtractIndex (a = v, b = i); Call/Closure (a = func);
                            // CallIndirect (a = callee); Load/Store/Move/Drop/Borrow (a = slot);
                            // BorrowRef/LoadRef/StoreRef (a = ref); Store/StoreRef (b = value)

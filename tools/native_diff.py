@@ -55,6 +55,7 @@ ALLOWED = {
     "div128": {"match"},
     "depth": {"match"},
     "branches": {"match"},
+    "prints": {"match"},
     "conversions": {"match"},
     "calls": {"match"},
     "large": {"match"},
@@ -90,7 +91,9 @@ class Runner:
             # The step limit guards the interpreter only; it is not language
             # semantics, and native code has no such limit (spec/native.md §5).
             return "step-limit", ""
-        if want is not None and (i.returncode, i.stdout.strip()) != (0, want):
+        if isinstance(want, str):
+            want = (0, want)
+        if want is not None and (i.returncode, i.stdout.strip()) != want:
             return "MISMATCH", f"interpreter: exit {i.returncode} stdout {i.stdout.strip()[:300]!r} {i.stderr.strip()[:200]}, expected {want}"
         first = lambda s: s.splitlines()[0] if s else ""
         results = {}
@@ -704,6 +707,108 @@ class Gen:
         return "\n".join(src)
 
 
+def print_program(r):
+    """Prints on the way through calls, operands, short circuits, branches,
+    loops, `match` and closures, sometimes ended by a trap. Returns the program
+    and (exit status, output): this generator follows the order of evaluation
+    itself. Nothing may be moved, dropped, repeated, or printed by a path that
+    is not taken."""
+    out = []
+    st = {"x": 0}
+
+    class Trap(Exception):
+        pass
+
+    def num(d):
+        """(source, evaluate) of an i64"""
+        c = r.randrange(9) if d < 4 else 0
+        k = r.randint(0, 99)
+        if c <= 1:
+            def leaf():
+                out.append(str(k))
+                return k
+            return f"p({k})", leaf
+        if c == 2:
+            (a, f), (b, g) = num(d + 1), num(d + 1)
+            op = r.choice(["+%", "-%", "^"])
+
+            def two():
+                x, y = f(), g()
+                v = x + y if op == "+%" else x - y if op == "-%" else x ^ y
+                return (v + (1 << 63)) % (1 << 64) - (1 << 63)
+            return f"({a} {op} {b})", two
+        if c == 3:
+            (q, h), (a, f), (b, g) = cond(d + 1), num(d + 1), num(d + 1)
+            return f"(if {q} {{ {a} }} else {{ {b} }})", lambda: f() if h() else g()
+        if c == 4:
+            args, j = [num(d + 1) for _ in range(3)], r.randrange(3)
+
+            def call():
+                a = [f() for _, f in args]
+                out.append("call")
+                return a[j]
+            return f"take{j}({', '.join(a for a, _ in args)})", call
+        if c == 5:
+            (a, f), (b, g), (e, h) = num(d + 1), num(d + 1), num(d + 1)
+            return f"(match ({a}) & 1023 {{ v if v % 3 == 0 => {b}, _ => {e} }})", lambda: (g if f() % 1024 % 3 == 0 else h)()
+        if c == 6:
+            def bump():
+                st["x"] += 1
+                out.append(str(st["x"]))
+                return st["x"]
+            return "bump(&x)", bump
+        if c == 7:
+            (a, f), n = num(d + 1), r.randint(0, 3)
+
+            def loop():
+                v = 0
+                for i in range(n):
+                    out.append("i" if i % 2 else "true")
+                    v ^= f()
+                return v
+            return (f"{{ var v: i64 = 0\n    for i in 0..{n} {{\n        if i % 2 == 0 {{ io.print(true) }} else {{ io.print('i') }}\n"
+                    f"        v = v ^ {a}\n    }}\n    v }}"), loop
+        a, f = num(d + 1)
+
+        def div():
+            v = f() % 32
+            if v == 0:
+                raise Trap
+            return 1000 // v
+        return f"(1000 / ({a} & 31))", div
+
+    def cond(d):
+        c = r.randrange(4) if d < 4 else 0
+        k = r.randint(0, 1)
+        if c == 0:
+            def leaf():
+                out.append("yes" if k else "no")
+                return bool(k)
+            return f"q({'true' if k else 'false'})", leaf
+        (a, f), (b, g) = cond(d + 1), cond(d + 1)
+        if c == 1:
+            return f"({a} && {b})", lambda: f() and g()
+        if c == 2:
+            return f"({a} || {b})", lambda: f() or g()
+        return f"!{a}", lambda: not f()
+
+    body, status, trapped = "", 0, False
+    for k in range(r.randint(2, 5)):
+        src, ev = num(0)
+        body += f"    let r{k} = {src}\n    io.print(r{k})\n"
+        if not trapped:
+            try:
+                out.append(str(ev()))
+            except Trap:
+                trapped = True
+    src = ("use std.io\nfn p(k: i64) -> i64 {\n    io.print(k)\n    k\n}\n"
+           "fn q(b: bool) -> bool {\n    io.print(if b { \"yes\" } else { \"no\" })\n    b\n}\n"
+           + "".join(f"fn take{j}(a: i64, b: i64, c: i64) -> i64 {{\n    io.print(\"call\")\n    {'abc'[j]}\n}}\n" for j in range(3)) +
+           "fn bump(x: inout i64) -> i64 {\n    x += 1\n    io.print(x)\n    x\n}\n"
+           f"fn main() {{\n    var x: i64 = 0\n{body}}}\n")
+    return src, (101 if trapped else 0, "\n".join(out))
+
+
 def conv_program(r):
     """Checked conversions between random pairs of number types, at the edges
     of both. Returns the program and its answer: each conversion is worked out
@@ -1045,6 +1150,7 @@ def main():
     ap.add_argument("--div128", type=int, default=0)
     ap.add_argument("--depth", type=int, default=0)
     ap.add_argument("--branches", type=int, default=0)
+    ap.add_argument("--prints", type=int, default=0)
     ap.add_argument("--conversions", type=int, default=0)
     ap.add_argument("--calls", type=int, default=0)
     ap.add_argument("--large", type=int, default=0)
@@ -1117,6 +1223,12 @@ def main():
         open(p, "w", encoding="utf-8").write(src)
         st, d = run.compare(p)
         tally("branches", st, d, f"br{k}", src)
+    for k in range(a.prints):
+        src, want = print_program(r)
+        p = os.path.join(work, f"print{k}.peg")
+        open(p, "w", encoding="utf-8").write(src)
+        st, d = run.compare(p, want)
+        tally("prints", st, d, f"print{k}", src)
     for k in range(a.conversions):
         src, want = conv_program(r)
         p = os.path.join(work, f"conv{k}.peg")

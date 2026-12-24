@@ -445,6 +445,16 @@ fn every_instruction_kind_is_type_checked() {
         ),
         "non-enum",
     );
+    // Print of something that is not a basic value.
+    let unit = inst(0, InstKind::Tuple(vec![]));
+    let print = Inst {
+        result: None,
+        kind: InstKind::Print { a: 0 },
+    };
+    rejects(
+        &single(vec![unit, print], vec![Type::unit()], Type::unit(), 0),
+        "print",
+    );
     // Conv of something that is not a number.
     let yes = inst(0, InstKind::Const(Const::Bool(true)));
     let to = Type::Int(IntTy::U8);

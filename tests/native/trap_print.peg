@@ -1,0 +1,13 @@
+//@ trap: attempt to divide by zero
+//@ output: before
+// What was printed before a trap is still written.
+use std.io
+
+fn main() -> i32 {
+    var d = 1
+    io.print("before")
+    d -= 1
+    let x = 5 / d
+    io.print("after")
+    x
+}

@@ -133,7 +133,7 @@ struct Reader {
     i.has_result = boolean();
     if (i.has_result) i.result = id();
     auto k = byte();
-    if (k > (minor >= 2 ? 25 : 24)) fail("bad instruction tag");
+    if (k > (minor >= 3 ? 26 : minor >= 2 ? 25 : 24)) fail("bad instruction tag");
     i.op = static_cast<Op>(k);
     switch (i.op) {
     case Op::Const: {
@@ -175,7 +175,7 @@ struct Reader {
     case Op::Repeat: i.a = id(); i.n = uleb(); break;
     case Op::Extract: i.a = id(); i.idx = id(); break;
     case Op::ExtractIndex: i.a = id(); i.b = id(); break;
-    case Op::Tag: i.a = id(); break;
+    case Op::Tag: case Op::Print: i.a = id(); break;
     case Op::VariantField: i.a = id(); i.b = id(); i.idx = id(); break;
     case Op::Call: case Op::CallIndirect: case Op::Closure: i.a = id(); i.args = ids(); break;
     case Op::Move: i.a = id(); i.args = ids(); break;
@@ -258,7 +258,7 @@ struct Validator {
         switch (i.op) {
         case Op::Const: break;
         case Op::Bin: case Op::Cmp: val(i.a); val(i.b); break;
-        case Op::Un: case Op::Cast: case Op::Conv: case Op::Extract: case Op::Tag: case Op::Repeat: case Op::VariantField: val(i.a); break;
+        case Op::Un: case Op::Cast: case Op::Conv: case Op::Print: case Op::Extract: case Op::Tag: case Op::Repeat: case Op::VariantField: val(i.a); break;
         case Op::ExtractIndex: val(i.a); val(i.b); break;
         case Op::Load: case Op::Borrow: slot(i.a); path(i.path); break;
         case Op::Store: slot(i.a); path(i.path); val(i.b); break;

@@ -1,0 +1,55 @@
+//@ result: 7
+//@ output: text with "quotes", é, 漢, 🦀 and no escapes
+//@ output:
+//@ output: x
+//@ output: 🦀
+//@ output: true
+//@ output: -128
+//@ output: 340282366920938463463374607431768211455
+//@ output: -170141183460469231731687303715884105728
+//@ output: 1.0
+//@ output: 0.1
+//@ output: 1e300
+//@ output: NaN
+//@ output: -inf
+//@ output: one
+//@ output: two
+//@ output: 3
+//@ output: 0
+//@ output: 1
+//@ output: 2
+//@ output: by value
+//@ output: 5
+// `std.io.print` writes a basic value and a line break (spec/semantics.md §8).
+use std.io
+use std.io.print as show
+
+fn say(text: str, n: i32) -> i32 {
+    io.print(text)
+    n
+}
+
+fn main() -> i32 {
+    io.print("text with \"quotes\", é, 漢, 🦀 and no escapes")
+    io.print("")
+    io.print('x')
+    io.print('🦀')
+    io.print(true)
+    io.print(-128i8)
+    io.print(340282366920938463463374607431768211455u128)
+    show(-170141183460469231731687303715884105728i128)
+    let zero = 0.0f64
+    std.io.print(1.0)
+    io.print(0.1f32)
+    io.print(1e300)
+    io.print(zero / zero)
+    io.print(-1.0 / zero)
+    // Arguments and operands print in the order they are evaluated.
+    io.print(say("one", 1) + say("two", 2))
+    for i in 0..3 { io.print(i) }
+    let f: fn(str) -> () = io.print
+    f("by value")
+    let g = (n: usize) => io.print(n)
+    g("bytes".len)
+    7
+}

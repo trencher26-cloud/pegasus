@@ -137,6 +137,11 @@ def Pg_ConvOp : Pg_Op<"conv"> {
   let results = (outs AnyType:$result);
   let hasVerifier = 1;
 }
+def Pg_PrintOp : Pg_Op<"print"> {
+  let summary = "write a basic value and a line break to standard output";
+  let arguments = (ins AnyType:$operand);
+  let hasVerifier = 1;
+}
 def Pg_SlotOp : Pg_Op<"slot"> {
   let summary = "a function-local storage slot (entry block, in slot order)";
   let arguments = (ins OptionalAttr<StrAttr>:$name);

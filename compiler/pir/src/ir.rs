@@ -134,6 +134,11 @@ pub enum InstKind {
         a: ValueId,
         to: Type,
     },
+    /// Write a `str`, `bool`, `char`, integer, `f32` or `f64` and a line break
+    /// to standard output (PIRB 1.3). No result.
+    Print {
+        a: ValueId,
+    },
     /// A lossless conversion to `to` (sema guarantees losslessness).
     Cast {
         a: ValueId,
@@ -481,6 +486,7 @@ impl Module {
             InstKind::Cmp { op, a, b } => {
                 format!("cmp.{} %{a}, %{b}", format!("{op:?}").to_lowercase())
             }
+            InstKind::Print { a } => format!("print %{a}"),
             InstKind::Conv { a, to } => format!("conv %{a} to {}", self.ty(to)),
             InstKind::Cast { a, to } => format!("cast %{a} to {}", self.ty(to)),
             InstKind::Load { slot, path: p } => format!("load ${slot}{}", path(p)),

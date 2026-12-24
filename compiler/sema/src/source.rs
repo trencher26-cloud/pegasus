@@ -88,3 +88,6 @@ impl Loader for FsLoader {
 }
 
 pub const PRELUDE_SRC: &str = include_str!("../prelude/core.peg");
+
+/// The standard library: the package `std`.
+pub const STD_SRC: &str = include_str!("../prelude/std.peg");

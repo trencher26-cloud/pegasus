@@ -9,6 +9,7 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <signal.h>
 #endif
 #include <math.h>
 #include <stdio.h>
@@ -178,6 +179,39 @@ void pg_rt_print_text(const unsigned char *s, uint64_t len) {
     i += n;
   }
   fputc('"', stdout);
+}
+
+/* ---- `print`: the value as it is (a `str` or `char` without quotes), then
+ * a line break. Numbers and `bool` use the functions above. */
+
+_Noreturn void pg_rt_trap(const char *msg);
+
+void pg_rt_write_str(const unsigned char *s, uint64_t len) { fwrite(s, 1, (size_t)len, stdout); }
+
+void pg_rt_write_char(uint32_t c) {
+  unsigned char b[4];
+  size_t n = 0;
+  if (c < 0x80) {
+    b[n++] = (unsigned char)c;
+  } else {
+    if (c >= 0x10000) b[n++] = (unsigned char)(0xf0 | c >> 18);
+    else if (c >= 0x800) b[n++] = (unsigned char)(0xe0 | c >> 12);
+    else b[n++] = (unsigned char)(0xc0 | c >> 6);
+    if (c >= 0x10000) b[n++] = (unsigned char)(0x80 | (c >> 12 & 63));
+    if (c >= 0x800) b[n++] = (unsigned char)(0x80 | (c >> 6 & 63));
+    b[n++] = (unsigned char)(0x80 | (c & 63));
+  }
+  fwrite(b, 1, n, stdout);
+}
+
+void pg_rt_end_line(void) {
+  putc('\n', stdout);
+  if (ferror(stdout)) pg_rt_trap("cannot write to standard output");
+}
+
+/* At the end of the program: everything printed must have arrived. */
+static void finish_output(void) {
+  if (fflush(stdout) != 0 || ferror(stdout)) pg_rt_trap("cannot write to standard output");
 }
 
 /* ---- 128-bit division: PIR's u128 and i128, which LLVM would turn into
@@ -407,10 +441,10 @@ void pg_rt_run(void (*program)(void)) {
   _setmode(_fileno(stdout), _O_BINARY);
   _setmode(_fileno(stderr), _O_BINARY);
   HANDLE h = CreateThread(NULL, PG_RT_STACK, pg_rt_thread, (LPVOID)program, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-  if (!h) { program(); return; }
+  if (!h) { program(); finish_output(); return; }
   WaitForSingleObject(h, INFINITE);
   CloseHandle(h);
-  fflush(stdout);
+  finish_output();
 }
 #else
 static void *pg_rt_thread(void *f) {
@@ -420,15 +454,16 @@ static void *pg_rt_thread(void *f) {
 void pg_rt_run(void (*program)(void)) {
   pthread_attr_t a;
   pthread_t t;
+  signal(SIGPIPE, SIG_IGN); /* a closed pipe is a trap, as in the interpreter */
   pthread_attr_init(&a);
   if (pthread_attr_setstacksize(&a, PG_RT_STACK) != 0 || pthread_create(&t, &a, pg_rt_thread, (void *)program) != 0) {
     pthread_attr_destroy(&a);
     program();
-    fflush(stdout);
+    finish_output();
     return;
   }
   pthread_attr_destroy(&a);
   pthread_join(t, NULL);
-  fflush(stdout);
+  finish_output();
 }
 #endif

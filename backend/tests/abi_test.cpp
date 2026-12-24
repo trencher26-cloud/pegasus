@@ -55,7 +55,7 @@ static pegasus_status emit(const std::vector<uint8_t> &b, std::string *ir = null
 }
 
 int main(int argc, char **argv) {
-  if (argc != 6) return 2;
+  if (argc != 7) return 2;
   auto good = slurp(argv[1]);
   auto unsup = slurp(argv[2]);
   auto beq = slurp(argv[3]);
@@ -107,7 +107,7 @@ int main(int argc, char **argv) {
   // instead of emitting `icmp ult i1`.
   {
     std::vector<std::size_t> at;
-    for (std::size_t i = 0; i + 5 < beq.size(); ++i)
+    for (std::size_t i = 8; i + 5 < beq.size(); ++i)  // after magic and version
       if (beq[i] == 1 && beq[i + 1] < 16 && beq[i + 2] == 3 && beq[i + 3] == 0 && beq[i + 4] < 16 && beq[i + 5] < 16)
         at.push_back(i + 3);
     EXPECT(at.size() == 1, "fixture has exactly one cmp.eq");
@@ -133,7 +133,7 @@ int main(int argc, char **argv) {
   reseal(v);
   EXPECT(emit(v, nullptr, &err) == PEGASUS_ERR_FORMAT && err.find("version") != std::string::npos, "major 2 refused");
   v = good;
-  v[6] = 3;
+  v[6] = 4;
   reseal(v);
   EXPECT(emit(v) == PEGASUS_ERR_FORMAT, "newer minor refused");
   // Unary `len` came with PIRB 1.1: 1.0 files are still read, but cannot use it.
@@ -142,7 +142,7 @@ int main(int argc, char **argv) {
   reseal(v);
   EXPECT(emit(v) == PEGASUS_OK, "a 1.0 file is read");
   v = slurp(argv[4]);
-  EXPECT(v[6] == 2 && emit(v) == PEGASUS_OK, "len translates");
+  EXPECT(v[6] == 3 && emit(v) == PEGASUS_OK, "len translates");
   v[6] = 0;
   reseal(v);
   EXPECT(emit(v, nullptr, &err) == PEGASUS_ERR_FORMAT && err.find("unary operator") != std::string::npos,
@@ -154,6 +154,13 @@ int main(int argc, char **argv) {
   reseal(v);
   EXPECT(emit(v, nullptr, &err) == PEGASUS_ERR_FORMAT && err.find("instruction tag") != std::string::npos,
          "a 1.1 file cannot use conv");
+  // `print` came with PIRB 1.3.
+  v = slurp(argv[6]);
+  EXPECT(emit(v) == PEGASUS_OK, "print translates");
+  v[6] = 2;
+  reseal(v);
+  EXPECT(emit(v, nullptr, &err) == PEGASUS_ERR_FORMAT && err.find("instruction tag") != std::string::npos,
+         "a 1.2 file cannot use print");
   v = good;
   v[8] = 0;  // flags: not verified
   reseal(v);
