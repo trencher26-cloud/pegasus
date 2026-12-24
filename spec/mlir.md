@@ -209,7 +209,8 @@ variable `PEGASUS_MLIR_OPT=0` leaves step 2 out.
    - *Allowed in an arm:* integer operations whose result is defined for every
      operand, constant shifts, division by a constant power of two, reads of
      variables, and checks. No calls, writes, floats or array elements.
-   - *When:* `c` tests a single bit of data (`n % 2 == 0`, `x & 8 != 0`), the
+   - *When:* `c` tests a single bit of data (`n % 2 == 0`, `x & 8 != 0`; not
+     `x % 2 == 7`, which is never true), the
      arms have at least one check and at most six operations. Other conditions
      are usually predicted well, and computing both arms would then cost up to
      2.9 times (bench/README.md, PIR0.6j). A bit of a loop counter is excluded

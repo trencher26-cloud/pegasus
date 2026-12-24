@@ -106,8 +106,9 @@ bool counter(Value v) {
 // processor learns, so `x`, the value tested, must not be one.
 bool testsBit(Value c, Value &x) {
   auto cmp = c.getDefiningOp<LLVM::ICmpOp>();
+  APInt with;  // what the bit is compared with
   if (!cmp || (cmp.getPredicate() != LLVM::ICmpPredicate::eq && cmp.getPredicate() != LLVM::ICmpPredicate::ne) ||
-      !matchPattern(cmp.getRhs(), m_Constant()))
+      !matchPattern(cmp.getRhs(), m_ConstantInt(&with)))
     return false;
   Operation *d = cmp.getLhs().getDefiningOp();
   APInt n;
@@ -117,7 +118,10 @@ bool testsBit(Value c, Value &x) {
     if (!isa<LLVM::AndOp>(d) || !matchPattern(x, m_ConstantInt(&n))) return false;
     x = d->getOperand(1);
   }
-  return isa<LLVM::AndOp>(d) ? n.isPowerOf2() : isa<LLVM::URemOp, LLVM::SRemOp>(d) && n == 2;
+  // A result the operation cannot have (`x % 2 == 7`) makes `c` a constant.
+  if (isa<LLVM::AndOp>(d)) return n.isPowerOf2() && (with.isZero() || with == n);
+  if (n != 2) return false;
+  return (isa<LLVM::URemOp>(d) && with.ule(1)) || (isa<LLVM::SRemOp>(d) && (with.ule(1) || with.isAllOnes()));
 }
 
 // One side of a branch: a block of its own that goes on to `merge`, or the
