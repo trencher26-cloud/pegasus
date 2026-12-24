@@ -1,0 +1,18 @@
+// `x.to_T()` on numbers gives an `Option<T>`, for every pair of number types.
+const SMALL: Option<u8> = 300u32.to_u8()
+
+fn all(x: i64) -> bool {
+    let a: Option<i8> = x.to_i8()
+    let b: Option<u128> = x.to_u128()
+    let c: Option<usize> = x.to_usize()
+    let d: Option<f32> = x.to_f32()
+    let e: Option<i64> = x.to_i64()
+    let f: Option<isize> = 2.5f32.to_isize()
+    let g: Option<f64> = 2.5f64.to_f64()
+    match (a, b, c, d) {
+        (Some(p), Some(_), Some(_), Some(q)) => p == 5 && q == 5.0,
+        _ => false,
+    }
+}
+
+fn main() -> bool = all(5)

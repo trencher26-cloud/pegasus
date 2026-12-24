@@ -12,7 +12,7 @@ use pegasus_sema::ty::{FloatTy, IntTy};
 
 pub const MAGIC: &[u8; 4] = b"PIRB";
 pub const VERSION_MAJOR: u16 = 1;
-pub const VERSION_MINOR: u16 = 1;
+pub const VERSION_MINOR: u16 = 2;
 /// Header flag: the module passed the PIR verifier when it was encoded.
 pub const FLAG_VERIFIED: u64 = 1;
 
@@ -258,6 +258,11 @@ impl W {
                 self.b(*op as u8);
                 self.u(*a as u64);
                 self.u(*b as u64);
+            }
+            Conv { a, to } => {
+                self.b(25);
+                self.u(*a as u64);
+                self.ty(to);
             }
             Cast { a, to } => {
                 self.b(4);
@@ -837,6 +842,10 @@ impl R<'_> {
                 r: self.id()?,
                 path: self.path()?,
                 v: self.id()?,
+            },
+            25 if self.minor >= 2 => InstKind::Conv {
+                a: self.id()?,
+                to: self.ty()?,
             },
             k => return Err(format!("bad instruction tag {k}")),
         };

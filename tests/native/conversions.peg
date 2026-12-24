@@ -1,0 +1,45 @@
+//@ result: ([None, Some(255), None], [Some(-128), None], (None, Some(3), Some(7)), [Some(255), None, Some(0), None, None], [Some(-9223372036854775808), None], [Some(9007199254740992.0), Some(9007199254740996.0)], [Some(3.4028234663852886e38), None, Some(NaN), Some(inf)], [None, Some(3.4028235e38)], [None, Some(0)], [Some(170141183460469212842221372237303250944), None], (None, Some(100)), (Some(7), -1))
+// Checked conversions between numbers (spec/semantics.md §4.8): `None` if the
+// value does not fit; a float loses its fraction, or is rounded to nearest.
+
+fn half(x: u64) -> Option<u8> {
+    let y = x.to_u8()?
+    Some(y / 2)
+}
+
+// A trait's method of the same name is reached through the trait.
+trait Code {
+    fn to_u8(self) -> i32
+}
+impl Code for u32 {
+    fn to_u8(self) -> i32 = -1
+}
+fn code<T: Code>(x: T) -> i32 = x.to_u8()
+
+fn main() -> ([Option<u8>; 3], [Option<i8>; 2], (Option<usize>, Option<isize>, Option<u64>), [Option<u8>; 5], [Option<i64>; 2], [Option<f64>; 2], [Option<f64>; 4], [Option<f32>; 2], [Option<u128>; 2], [Option<i128>; 2], (Option<u8>, Option<u8>), (Option<u8>, i32)) {
+    let nan = 0.0f64 / 0.0
+    let inf = 1.0f64 / 0.0
+    // The largest f32, and the first f64 that would round past it.
+    let top = 340282346638528859811704183484516925440.0f64
+    let over = 340282356779733661637539395458142568448.0f64
+    let wide = (x: f64) => match x.to_f32() {
+        Some(v) => Some(v as f64),
+        None => None,
+    }
+    // As integers: 2^128 - 2^103, which rounds to 2^128, and one less.
+    let edge: u128 = 340282356779733661637539395458142568448
+    (
+        [256u32.to_u8(), 255i64.to_u8(), (-1i32).to_u8()],
+        [(-128i64).to_i8(), 128u8.to_i8()],
+        ((-1i64).to_usize(), "abc".len.to_isize(), 7usize.to_u64()),
+        [255.9f64.to_u8(), 256.0f64.to_u8(), (-0.9f64).to_u8(), (-1.0f64).to_u8(), nan.to_u8()],
+        [(-9223372036854775808.0f64).to_i64(), 9223372036854775808.0f64.to_i64()],
+        [9007199254740993u64.to_f64(), 9007199254740995u64.to_f64()],
+        [wide(top), wide(over), wide(nan), wide(inf)],
+        [edge.to_f32(), (edge - 1).to_f32()],
+        [340282366920938463463374607431768211456.0f64.to_u128(), 0.99f32.to_u128()],
+        [170141183460469212842221372237303250944.0f64.to_i128(), 170141183460469231731687303715884105728.0f64.to_i128()],
+        (half(300), half(200)),
+        (7u32.to_u8(), code(7u32)),
+    )
+}

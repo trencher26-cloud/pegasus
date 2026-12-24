@@ -133,7 +133,7 @@ struct Reader {
     i.has_result = boolean();
     if (i.has_result) i.result = id();
     auto k = byte();
-    if (k > 24) fail("bad instruction tag");
+    if (k > (minor >= 2 ? 25 : 24)) fail("bad instruction tag");
     i.op = static_cast<Op>(k);
     switch (i.op) {
     case Op::Const: {
@@ -166,7 +166,7 @@ struct Reader {
       break;
     case Op::Un: i.uop = tagged<UnOp>(minor >= 1 ? 4 : 3, "unary operator"); i.a = id(); break;
     case Op::Cmp: i.cop = tagged<CmpOp>(6, "comparison"); i.a = id(); i.b = id(); break;
-    case Op::Cast: i.a = id(); i.to = ty(); break;
+    case Op::Cast: case Op::Conv: i.a = id(); i.to = ty(); break;
     case Op::Load: i.a = id(); i.path = path(); break;
     case Op::Store: i.a = id(); i.path = path(); i.b = id(); break;
     case Op::Tuple: case Op::Array: i.args = ids(); break;
@@ -258,7 +258,7 @@ struct Validator {
         switch (i.op) {
         case Op::Const: break;
         case Op::Bin: case Op::Cmp: val(i.a); val(i.b); break;
-        case Op::Un: case Op::Cast: case Op::Extract: case Op::Tag: case Op::Repeat: case Op::VariantField: val(i.a); break;
+        case Op::Un: case Op::Cast: case Op::Conv: case Op::Extract: case Op::Tag: case Op::Repeat: case Op::VariantField: val(i.a); break;
         case Op::ExtractIndex: val(i.a); val(i.b); break;
         case Op::Load: case Op::Borrow: slot(i.a); path(i.path); break;
         case Op::Store: slot(i.a); path(i.path); val(i.b); break;

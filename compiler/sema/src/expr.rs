@@ -656,10 +656,16 @@ impl<'s, 'a> Cx<'s, 'a> {
         }
         if !lossless(&f, to) {
             let (a, b) = (self.s.ty_str(&f), self.s.ty_str(to));
+            let number = |t: &Ty| matches!(t, Ty::Int(_) | Ty::Float(_));
+            let hint = if number(&f) && number(to) {
+                format!("; `x.to_{b}()` gives an `Option`, `None` if the value does not fit")
+            } else {
+                String::new()
+            };
             self.err(
                 "T090",
                 span,
-                format!("`{a} as {b}` is not a lossless conversion; `as` only widens (checked conversions need the standard library)"),
+                format!("`{a} as {b}` is not a lossless conversion; `as` only widens{hint}"),
             );
         }
     }

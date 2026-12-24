@@ -65,6 +65,7 @@ deferred; see `DEFERRED.md` PIR-1.
 | `len a` | the bytes of a `str`, as `usize` (the length of an array is a constant) |
 | `cmp.op a, b` | comparison → `bool`; operands of one type; `eq`/`ne` on any type but functions, regions and references; `lt`/`le`/`gt`/`ge` only on integers, floats, `char` and `str` (not `bool`, spec/semantics.md §6) |
 | `cast a to T` | lossless conversion (sema guarantees losslessness) |
+| `conv a to T` | conversion between any two of the integer types, `f32` and `f64`, defined for every value: an integer wraps to the width of `T`; a float becomes its integer part clamped to the range of `T` (NaN: 0); a float `T` gets the nearest value, ties to even (possibly infinite). A checked conversion is comparisons with the bounds and a `conv` in the branch where they hold |
 | `load $s.path`, `store $s.path, v` | slot access; a path of `.field` and `[index]` steps; indices are bounds-checked |
 | `tuple`, `struct`, `variant`, `array`, `repeat` | build aggregates |
 | `extract v.i`, `index v[i]` | field of a tuple/struct; bounds-checked array element |

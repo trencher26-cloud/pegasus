@@ -238,9 +238,10 @@ pub(crate) fn zonk_expr(tab: &InferTable, e: &mut Expr, un: &mut Option<Span>) {
             zonk_expr(tab, recv, un);
             zonk_expr(tab, index, un);
         }
-        ExprKind::Unary { expr, .. } | ExprKind::Cast(expr) | ExprKind::Try { expr, .. } => {
-            zonk_expr(tab, expr, un)
-        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Cast(expr)
+        | ExprKind::Convert(expr)
+        | ExprKind::Try { expr, .. } => zonk_expr(tab, expr, un),
         ExprKind::Binary { lhs, rhs, .. } => {
             zonk_expr(tab, lhs, un);
             zonk_expr(tab, rhs, un);

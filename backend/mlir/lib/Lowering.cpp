@@ -837,6 +837,8 @@ public:
     decl("memcmp", i(32), {ptr(), ptr(), i(64)}, false);
     // Little-endian halves, which is how the targets store an i128.
     decl("pg_rt_udivmod128", voidTy(), {i(64), i(64), i(64), i(64), ptr()}, false);
+    decl("pg_rt_int128_to_float", f64, {i(64), i(64), i(32), i(32)}, false);
+    decl("pg_rt_float_to_int128", voidTy(), {f64, i(32), ptr()}, false);
     decl("pg_rt_pow", f64, {f64, f64}, false);
     decl("pg_rt_powi", f64, {f64, i(32)}, false);
     decl("pg_rt_powif", f32, {f32, i(32)}, false);
@@ -906,6 +908,21 @@ public:
     OpBuilder::InsertionGuard g(b);
     b.setInsertionPointToEnd(mod_.getBody());
     return b.create<LLVM::LLVMFuncOp>(l, name, LLVM::LLVMFunctionType::get(ret, args), LLVM::Linkage::Internal);
+  }
+
+  // The integer part of the double x, clamped to i128 or u128 (NaN: 0).
+  Value floatToInt128(OpBuilder &b, Location l, Value x, bool sg) {
+    if (helpers_.insert("pg.float_to_int128").second) {
+      Type f64 = Float64Type::get(ctx_);
+      auto f = internal(b, l, "pg.float_to_int128", i(128), {f64, i(32)});
+      OpBuilder::InsertionGuard g(b);
+      Block *entry = b.createBlock(&f.getBody(), {}, {f64, i(32)}, {l, l});
+      b.setInsertionPointToEnd(entry);
+      Value out = b.create<LLVM::AllocaOp>(l, ptr(), i(128), cint(b, l, 64, 1), 0);
+      call(b, l, "pg_rt_float_to_int128", {entry->getArgument(0), entry->getArgument(1), out});
+      b.create<LLVM::ReturnOp>(l, b.create<LLVM::LoadOp>(l, i(128), out));
+    }
+    return call1(b, l, i(128), "pg.float_to_int128", {x, cint(b, l, 32, sg)});
   }
 
   // 128-bit `udiv`, `urem`, `sdiv`, `srem` (truncating, as LLVM's): one 64-bit
@@ -1543,6 +1560,56 @@ struct CastLowering : Pat<CastOp> {
   }
 };
 
+// A conversion between any two number types, defined for every value.
+struct ConvLowering : Pat<ConvOp> {
+  using Pat::Pat;
+  LogicalResult matchAndRewrite(ConvOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
+    Location l = op.getLoc();
+    Value x = a.getOperand();
+    Type T = conv(op.getType()), F = x.getType();
+    auto fi = dyn_cast<IntType>(op.getOperand().getType()), ti = dyn_cast<IntType>(op.getType());
+    if (!T) return failure();
+    if (fi && ti) {
+      unsigned fw = fi.getBits(), tw = ti.getBits();
+      if (fw == tw) rw.replaceOp(op, x);
+      else if (fw > tw) rw.replaceOpWithNewOp<LLVM::TruncOp>(op, T, x);
+      else if (fi.isSigned()) rw.replaceOpWithNewOp<LLVM::SExtOp>(op, T, x);
+      else rw.replaceOpWithNewOp<LLVM::ZExtOp>(op, T, x);
+      return success();
+    }
+    Type f64 = rw.getF64Type();
+    if (!fi && !ti) {
+      if (F == T) rw.replaceOp(op, x);
+      else if (T == f64) rw.replaceOpWithNewOp<LLVM::FPExtOp>(op, T, x);
+      else rw.replaceOpWithNewOp<LLVM::FPTruncOp>(op, T, x);
+      return success();
+    }
+    if (fi) {
+      if (fi.getBits() < 128) {
+        if (fi.isSigned()) rw.replaceOpWithNewOp<LLVM::SIToFPOp>(op, T, x);
+        else rw.replaceOpWithNewOp<LLVM::UIToFPOp>(op, T, x);
+        return success();
+      }
+      Value lo = rw.create<LLVM::TruncOp>(l, lib.i(64), x);
+      Value hi = rw.create<LLVM::TruncOp>(l, lib.i(64), rw.create<LLVM::LShrOp>(l, x, lib.cint(rw, l, 128, 64)));
+      Value d = lib.call1(rw, l, f64, "pg_rt_int128_to_float",
+                          {lo, hi, lib.cint(rw, l, 32, fi.isSigned()), lib.cint(rw, l, 32, T == f64 ? 53 : 24)});
+      if (T == f64) rw.replaceOp(op, d);
+      else rw.replaceOpWithNewOp<LLVM::FPTruncOp>(op, T, d);  // exact, or infinity from 2^128
+      return success();
+    }
+    if (ti.getBits() < 128) {
+      std::string nm = std::string(ti.isSigned() ? "llvm.fptosi.sat.i" : "llvm.fptoui.sat.i") + std::to_string(ti.getBits()) +
+                       (F == f64 ? ".f64" : ".f32");
+      rw.replaceOpWithNewOp<LLVM::CallIntrinsicOp>(op, T, rw.getStringAttr(nm), ValueRange{x});
+      return success();
+    }
+    if (F != f64) x = rw.create<LLVM::FPExtOp>(l, f64, x);
+    rw.replaceOp(op, lib.floatToInt128(rw, l, x, ti.isSigned()));
+    return success();
+  }
+};
+
 struct SlotLowering : Pat<SlotOp> {
   using Pat::Pat;
   LogicalResult matchAndRewrite(SlotOp op, OpAdaptor, ConversionPatternRewriter &rw) const override {
@@ -2141,7 +2208,7 @@ LowerResult lowerToLLVM(ModuleOp mod) {
   target.addLegalOp<ModuleOp>();
   target.addIllegalDialect<PgDialect, func::FuncDialect>();
   RewritePatternSet patterns(ctx);
-  patterns.add<FuncLowering, ConstLowering, BinLowering, UnLowering, CmpLowering, CastLowering, SlotLowering,
+  patterns.add<FuncLowering, ConstLowering, BinLowering, UnLowering, CmpLowering, CastLowering, ConvLowering, SlotLowering,
                LoadLowering, MoveLowering, StoreLowering, DropLowering, BorrowLowering, BorrowRefLowering,
                LoadRefLowering, StoreRefLowering, AggregateLowering<TupleOp>, AggregateLowering<StructOp>,
                AggregateLowering<ArrayOp>, VariantLowering, ClosureLowering, CallIndirectLowering, TagLowering, VariantFieldLowering, RepeatLowering, ExtractLowering, ExtractIndexLowering, CallLowering,

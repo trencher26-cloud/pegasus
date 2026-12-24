@@ -643,6 +643,23 @@ impl<'s, 'a> Cx<'s, 'a> {
         }
     }
 
+    /// The target of a built-in conversion `x.to_T()` on a number, which
+    /// counts as an inherent method (spec/semantics.md §4.8).
+    fn conversion(recv: &Ty, name: &str) -> Option<Ty> {
+        use crate::ty::{FloatTy, IntTy};
+        let half = |f: FloatTy| matches!(f, FloatTy::F16 | FloatTy::Bf16);
+        match recv {
+            Ty::Int(_) => {}
+            Ty::Float(f) if !half(*f) => {}
+            _ => return None,
+        }
+        let t = name.strip_prefix("to_")?;
+        if let Some(i) = IntTy::from_name(t) {
+            return Some(Ty::Int(i));
+        }
+        FloatTy::from_name(t).filter(|f| !half(*f)).map(Ty::Float)
+    }
+
     fn field_access(&mut self, r: Expr, name: &str, span: Span) -> Expr {
         let rt = self.tab.shallow(&r.ty);
         match &rt {
@@ -803,6 +820,30 @@ impl<'s, 'a> Cx<'s, 'a> {
                                 }
                             }
                         }
+                    }
+                    if let Some(to) = Self::conversion(&rt, name) {
+                        if ga.is_some() {
+                            self.err(
+                                "T011",
+                                callee.span,
+                                format!("`{name}` takes no generic arguments"),
+                            );
+                        }
+                        if !args.is_empty() {
+                            self.err(
+                                "T058",
+                                span,
+                                format!("`{name}` takes no arguments, found {}", args.len()),
+                            );
+                            for a in args {
+                                self.expr(&a.value, None);
+                            }
+                        }
+                        return Expr {
+                            span,
+                            ty: Ty::Adt(self.s.option, vec![to]),
+                            kind: ExprKind::Convert(Box::new(r)),
+                        };
                     }
                     let Some((m, pargs)) = self.lookup_assoc(&rt, name, callee.span) else {
                         if !matches!(rt, Ty::Error) {

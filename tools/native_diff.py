@@ -21,8 +21,9 @@ on which programs are outside the native subset. Sources of programs:
 Usage: tools/native_diff.py <pegasus> <pegasus-native> <runtime> [--mlir PEGASUS_MLIR]
        [--intops N] [--floats N] [--strs N] [--places N] [--div128 N] [--depth N] [--large N] [--random N] [--seed S] [--mutated FILE] [--clang CLANG] [--keep DIR]
 """
-import argparse, glob, os, random, subprocess, sys, tempfile
+import argparse, glob, math, os, random, subprocess, sys, tempfile
 from decimal import Decimal
+from fractions import Fraction
 
 # Every program here builds in a second or two; more means that some construct
 # makes LLVM's work explode again (CHANGELOG-PIR0.6f).
@@ -54,6 +55,7 @@ ALLOWED = {
     "div128": {"match"},
     "depth": {"match"},
     "branches": {"match"},
+    "conversions": {"match"},
     "calls": {"match"},
     "large": {"match"},
     "mutated": {"match", "unsupported", "step-limit", "no-main"},
@@ -702,6 +704,96 @@ class Gen:
         return "\n".join(src)
 
 
+def conv_program(r):
+    """Checked conversions between random pairs of number types, at the edges
+    of both. Returns the program and its answer: each conversion is worked out
+    here with exact arithmetic (spec/semantics.md §4.8) and compared inside
+    the program."""
+    kinds = list(INT_TYPES) + ["f32", "f64"]
+    digits = {"f32": 24, "f64": 53}
+
+    def nearest(q, t):
+        """The value of type t nearest to the rational q, ties to even; None
+        if it is not finite."""
+        if q == 0:
+            return Fraction(0)
+        a, e = abs(q), 0
+        while a >= Fraction(2) ** (e + 1):
+            e += 1
+        while a < Fraction(2) ** e:
+            e -= 1
+        e = max(e, {"f32": -126, "f64": -1022}[t])
+        ulp = Fraction(2) ** (e - digits[t] + 1)
+        a = round(a / ulp) * ulp  # Fraction rounds ties to even
+        if a >= Fraction(2) ** {"f32": 128, "f64": 1024}[t]:
+            return None
+        return a if q > 0 else -a
+
+    def flt(q, t):
+        """A literal of a finite value (its double's shortest digits)."""
+        s = repr(float(q))
+        if "e" not in s and "." not in s:
+            s += ".0"
+        return (f"(-{s[1:]}{t})" if s[0] == "-" else s + t)
+
+    def near(q, t):
+        """q as a value of type t, or one of its neighbours."""
+        k = r.choice([-1, 0, 0, 1])
+        if t in INT_TYPES:
+            lo, hi = rng(t)
+            n = int(q) if abs(q) < 1 << 130 else (hi if q > 0 else lo)
+            return Fraction(min(hi, max(lo, n + k)))
+        x = nearest(q, t)
+        if x is None:
+            x = (1 if q > 0 else -1) * (2 - Fraction(2) ** (1 - digits[t])) * Fraction(2) ** {"f32": 127, "f64": 1023}[t]
+        if k and x:
+            e = math.frexp(float(x))[1] - digits[t]
+            if e > {"f32": -149, "f64": -1074}[t]:
+                y = nearest(x + k * Fraction(2) ** e, t)
+                x = x if y is None else y
+        return x
+
+    def value(f, t):
+        lo, hi = rng(r.choice([k for k in kinds if k in INT_TYPES])) if t in digits or r.random() < 0.2 else rng(t)
+        base = r.choice([lo, hi, lo - 1, hi + 1, 0, 1, -1, Fraction(-1, 2), Fraction(-999, 1000), hi + Fraction(1, 2), lo - Fraction(1, 2),
+                         1 << 24, (1 << 24) + 1, 1 << 53, (1 << 53) + 1, (1 << 128) - (1 << 103), (1 << 128) - (1 << 104),
+                         r.randint(lo, hi), r.randint(-300, 300), Fraction(r.randint(-10**6, 10**6), 1000),
+                         (r.getrandbits(r.choice([24, 25, 53, 54])) * 2 + 1) << r.randint(0, 70),
+                         Fraction(r.choice([1, -1, 3])) * Fraction(2) ** r.randint(-160, 140)])
+        return near(Fraction(base), f)
+
+    fs, main, n = "", "", 0
+    for k in range(8):
+        f, t = r.choice(kinds), r.choice(kinds)
+        xs, want = [], []
+        for _ in range(6):
+            if f in digits and r.random() < 0.12:
+                c = r.choice(["nan", "inf", "-inf"])
+                xs.append({"nan": f"(0.0{f} / 0.0{f})", "inf": f"(1.0{f} / 0.0{f})", "-inf": f"(-1.0{f} / 0.0{f})"}[c])
+                want.append("None => true, Some(_) => false" if t in INT_TYPES else
+                            "None => false, Some(v) => v != v" if c == "nan" else
+                            f"None => false, Some(v) => v == {xs[-1].replace(f, t)}")
+                continue
+            q = value(f, t)
+            xs.append(flt(q, f) if f in digits else lit(int(q), f))
+            if t in INT_TYPES:
+                y = math.trunc(q)
+                lo, hi = rng(t)
+                want.append(f"None => false, Some(v) => v == {lit(y, t)}" if lo <= y <= hi else "None => true, Some(_) => false")
+            else:
+                y = nearest(q, t)
+                want.append("None => true, Some(_) => false" if y is None else f"None => false, Some(v) => v == {flt(y, t)}")
+        checks = "".join(f"    if !(match xs[zero + {j}].to_{t}() {{ {w} }}) {{ bad += {1 << j} }}\n" for j, w in enumerate(want))
+        fs += f"// {f} to {t}\nfn c{k}(xs: [{f}; 6], zero: usize) -> u32 {{\n    var bad: u32 = 0\n{checks}    bad\n}}\n"
+        main += f"c{k}([{', '.join(xs)}], zero), "
+        n += 1
+    # `zero` is 0, but LLVM does not know: the conversions happen at run time.
+    src = (f"{fs}fn hidden(start: u64) -> usize {{\n    var n = start\n    var steps: usize = 0\n    while n != 1 {{\n"
+           f"        n = if n % 2 == 0 {{ n / 2 }} else {{ 3 * n + 1 }}\n        steps += 1\n    }}\n    steps - 111\n}}\n"
+           f"fn main() -> [u32; {n}] {{\n    let zero = hidden(27)\n    [{main[:-2]}]\n}}\n")
+    return src, "[" + ", ".join(["0"] * n) + "]"
+
+
 def branch_program(r):
     """Branches on a bit of data whose arms compute and check, and arithmetic
     with a constant: the MLIR path computes both arms ahead (spec/mlir.md §6)
@@ -953,6 +1045,7 @@ def main():
     ap.add_argument("--div128", type=int, default=0)
     ap.add_argument("--depth", type=int, default=0)
     ap.add_argument("--branches", type=int, default=0)
+    ap.add_argument("--conversions", type=int, default=0)
     ap.add_argument("--calls", type=int, default=0)
     ap.add_argument("--large", type=int, default=0)
     ap.add_argument("--seed", type=int, default=1)
@@ -1024,6 +1117,12 @@ def main():
         open(p, "w", encoding="utf-8").write(src)
         st, d = run.compare(p)
         tally("branches", st, d, f"br{k}", src)
+    for k in range(a.conversions):
+        src, want = conv_program(r)
+        p = os.path.join(work, f"conv{k}.peg")
+        open(p, "w", encoding="utf-8").write(src)
+        st, d = run.compare(p, want)
+        tally("conversions", st, d, f"conv{k}", src)
     for k in range(a.calls):
         src, want = call_program(r)
         p = os.path.join(work, f"call{k}.peg")

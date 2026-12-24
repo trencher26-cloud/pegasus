@@ -445,6 +445,19 @@ fn every_instruction_kind_is_type_checked() {
         ),
         "non-enum",
     );
+    // Conv of something that is not a number.
+    let yes = inst(0, InstKind::Const(Const::Bool(true)));
+    let to = Type::Int(IntTy::U8);
+    let conv = inst(1, InstKind::Conv { a: 0, to });
+    rejects(
+        &single(
+            vec![yes, conv],
+            vec![Type::Bool, Type::Int(IntTy::U8)],
+            Type::Bool,
+            0,
+        ),
+        "conv",
+    );
     // Cast that is not lossless.
     rejects(
         &single(

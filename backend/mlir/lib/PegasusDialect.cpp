@@ -366,6 +366,15 @@ LogicalResult CmpOp::verify() {
   return success();
 }
 
+LogicalResult ConvOp::verify() {
+  for (Type t : {getOperand().getType(), getResult().getType()}) {
+    auto f = dyn_cast<FloatType>(t);
+    if (!isa<IntType>(t) && !(f && (f.getKind() == 2 || f.getKind() == 3)))
+      return emitOpError("conv is defined on integers, f32 and f64");
+  }
+  return success();
+}
+
 LogicalResult LoadOp::verify() {
   auto t = placeType(*this, cast<SlotType>(getSlot().getType()).getElem(), getPath(), getIndices());
   return failed(t) ? failure() : expectType(*this, getType(), *t, "result");

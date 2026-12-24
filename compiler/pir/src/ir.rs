@@ -126,6 +126,14 @@ pub enum InstKind {
         a: ValueId,
         b: ValueId,
     },
+    /// A conversion between any two number types, defined for every value
+    /// (PIRB 1.2): an integer wraps to the target's width; a float becomes the
+    /// integer toward zero, clamped to the target's range (NaN: 0); a float
+    /// target gets the nearest value, ties to even.
+    Conv {
+        a: ValueId,
+        to: Type,
+    },
     /// A lossless conversion to `to` (sema guarantees losslessness).
     Cast {
         a: ValueId,
@@ -473,6 +481,7 @@ impl Module {
             InstKind::Cmp { op, a, b } => {
                 format!("cmp.{} %{a}, %{b}", format!("{op:?}").to_lowercase())
             }
+            InstKind::Conv { a, to } => format!("conv %{a} to {}", self.ty(to)),
             InstKind::Cast { a, to } => format!("cast %{a} to {}", self.ty(to)),
             InstKind::Load { slot, path: p } => format!("load ${slot}{}", path(p)),
             InstKind::Store { slot, path: p, v } => format!("store ${slot}{}, %{v}", path(p)),
