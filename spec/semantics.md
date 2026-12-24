@@ -240,12 +240,27 @@ pub trait Eq {
 - **Built in** for integers, `f32`, `f64`, `f16`, `bf16`, `bool`, `char` and `str`,
   and for tuples and arrays whose elements implement it. `core` implements it for
   `Option<T>` and `Result<T, E>` if their arguments do.
-- **A struct or enum asks for it.** `impl Eq for Point {}` compares every field
-  in declaration order; enums compare the variant first, then the fields of the
+- **An empty impl requests structural equality.** `impl Eq for Point {}` compares
+  every field in declaration order; enums compare the variant first, then the fields of the
   variant both have. Every part must implement `Eq` (T066 names the one that
   does not). A generic type states the condition: `impl<T: Eq> Eq for Pair<T> {}`.
-- **An impl with its own `eq` decides for itself**, also where the type is part
-  of another one.
+- **An impl that supplies `eq` defines custom equality.** The compiler uses that
+  method wherever two values of the type are compared, also as parts of another
+  type.
+- **What `==` expands to** follows from this, and settles that the default body
+  `self == other` does not call itself. For two operands of type `T`:
+  1. if the impl of `T` supplies `eq`, `==` calls it;
+  2. otherwise, if `T` is a struct, enum, tuple or array, `==` compares the
+     parts, each by these rules. It does not call `T`'s `eq`, supplied or default;
+  3. otherwise `T` is a basic type, and `==` is its built-in comparison.
+
+  The default body is used only where a type with an empty impl is compared
+  through the method (`a.eq(b)`), and is then rule 2. A type contains only
+  smaller types, so the expansion ends.
+- An `eq` that compares its own operands with `==` (`fn eq(self, other: Self) ->
+  bool = self == other` written in an impl) calls itself by rule 1, without end:
+  the program traps with a stack overflow. To compare every field, leave the
+  impl empty.
 - `a != b` is always `!(a == b)`; there is no method for it. Comparing stops at
   the first difference, reads its operands and moves nothing.
 - Raw pointers, function values and regions have no equality.
