@@ -105,6 +105,15 @@ aggregates) are type-checked but evaluated only by the comptime interpreter
 (not implemented yet); where a value is needed now (array length, const
 argument), they are U007.
 
+### 3.1 Attributes
+
+The grammar allows an attribute with any name before an item, field, variant,
+trait or impl member, `let` and `var`. No attribute has an effect yet, and each
+one is an error, because an attribute that is accepted and ignored would seem
+to work: U016 for the names that Phase 0 describes, R015 for any other. In
+particular there is no `@derive`: a type asks for a trait with an impl
+(`impl Copy for Point {}`).
+
 ## 4. Types
 
 Primitive: `bool char str i8..i128 isize u8..u128 usize f16 bf16 f32 f64`.
@@ -259,6 +268,7 @@ R — resolution
 | R011 | private field |
 | R013 | module file or root file not found |
 | R014 | module file ambiguous or loaded twice |
+| R015 | unknown attribute |
 
 T — types
 
@@ -348,6 +358,7 @@ U — valid syntax, not implemented yet
 | U013 | range values outside `for` | stdlib `Range` |
 | U014 | `for ... with` | parallel runtime |
 | U015 | iteration beyond ranges and arrays | stdlib `Iterator` |
+| U016 | `@budget`, `@inline`, `@layout`, `@parallel`, `@precision`, `@prefer`, `@simd`, `@target` | the feature each one controls |
 
 ## 8. The standard library
 

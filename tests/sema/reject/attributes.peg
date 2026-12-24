@@ -1,0 +1,47 @@
+// No attribute has an effect yet, so none is accepted, wherever it stands.
+@derive(Eq) // error: R015
+struct Point {
+    @key // error: R015
+    x: i32
+}
+
+@inline // error: U016
+fn one() -> i32 = 1
+
+@target(cpu.avx2) // error: U016
+@parallel(deterministic) // error: U016
+fn two() -> i32 = 2
+
+enum Shape {
+    @default // error: R015
+    Empty,
+    Round(i32),
+}
+
+trait Area {
+    @must_use // error: R015
+    fn area(self) -> i32
+}
+
+impl Area for Point {
+    @precision(contract) // error: U016
+    fn area(self) -> i32 = self.x
+}
+
+mod inner {
+    @prefer(gpu) // error: U016
+    pub fn three() -> i32 = 3
+}
+
+fn body() -> i32 {
+    let f = (n: i32) => {
+        @layout(soa) let xs = [n, n] // error: U016
+        xs[0]
+    }
+    if true {
+        @unused var y = 1 // error: R015
+        y += 1
+    }
+    @some.path let z = f(1) // error: R015
+    z
+}

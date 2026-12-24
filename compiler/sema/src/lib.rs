@@ -139,7 +139,41 @@ pub fn check_source(src: &str) -> Analysis {
     check_package(&MemLoader::new(&[("main.peg", src)]), "main.peg")
 }
 
+/// Attributes that Phase 0 describes and the compiler does not implement.
+const PLANNED_ATTRIBUTES: [&str; 8] = [
+    "budget",
+    "inline",
+    "layout",
+    "parallel",
+    "precision",
+    "prefer",
+    "simd",
+    "target",
+];
+
+/// No attribute has an effect yet, so each one is an error: one that is
+/// accepted and ignored would seem to work (spec/semantics.md §3.1).
+fn check_attributes(s: &mut items::Sema) {
+    for (i, file) in s.t.files.iter().enumerate() {
+        for (span, path) in &file.module.attributes {
+            let name = path.join(".");
+            let (code, message) = if PLANNED_ATTRIBUTES.contains(&name.as_str()) {
+                (
+                    "U016",
+                    format!("the attribute `@{name}` is not implemented yet"),
+                )
+            } else if name == "derive" {
+                ("R015", "unknown attribute `@derive`; a type asks for a trait with an impl, as in `impl Copy for Point {}`".into())
+            } else {
+                ("R015", format!("unknown attribute `@{name}`"))
+            };
+            s.diags.error(code, i as FileId, *span, message);
+        }
+    }
+}
+
 fn run(s: &mut items::Sema) {
+    check_attributes(s);
     let n = s.t.defs.len() as defs::DefId;
     // Item signatures first, then layouts, impls, and bodies.
     for d in 0..n {
