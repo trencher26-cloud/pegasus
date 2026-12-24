@@ -16,6 +16,26 @@ amounts and call depth.
 - The large-value threshold counts scalars, not bytes. It is a measured
   heuristic for x86-64, to be measured again for another target.
 
+## PIR0.6h, 2026-12-24 (call depth)
+
+Same machine; C, the previous direct emitter and the new code run in turns,
+best of 13 runs each, in ms:
+
+| Program | C | before (direct) | direct | MLIR |
+|---|---|---|---|---|
+| closures | 1004 | 983 | 925 | 921 |
+| collatz | 305 | 546 | 542 | 605 |
+| div128 | 35 | 49 | 48 | 48 |
+| enum_large | 139 | 190 | 185 | 186 |
+| enum_small | 284 | 449 | 509 | 304 |
+| fib | 112 | 374 | 237 | 235 |
+| matmul | 188 | 195 | 191 | 191 |
+| sieve | 103 | 155 | 154 | 113 |
+| strings | 1059 | 243 | 243 | 243 |
+
+Largest costs left: `fib` (2.1 times C: arguments passed by address, DEFERRED
+NATIVE-12) and `collatz` (1.8 times: overflow checks that C does not make).
+
 ## PIR0.6g, 2026-12-24 (128-bit division)
 
 Same machine and method. `div128` runs in 0.05 s (direct) and 0.08 s (MLIR)

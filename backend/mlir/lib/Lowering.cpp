@@ -8,7 +8,7 @@
 //     exactly as the direct emitter); unreachable functions are erased.
 //  2. Support check: everything outside the native subset is refused before
 //     any rewriting, so the conversion patterns never meet it.
-//  3. Module-level declarations and helpers: the runtime, `pg_rt_depth`, the
+//  3. Module-level declarations and helpers: the runtime, the
 //     check helpers, 128-bit division, `**`, and array fill loops.
 //  4. applyFullConversion with one pattern per pg operation plus func.func.
 //     Every pattern is a straight-line rewrite: run-time checks call small
@@ -24,6 +24,7 @@
 
 #include "pegasus/mlir/PegasusDialect.h"
 
+#include "../../src/call_depth.hpp"
 #include "../../src/large.hpp"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -60,9 +61,6 @@ struct Unsupported : std::runtime_error {
 struct Inconsistent : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
-
-// The call-depth limit (the reference interpreter's `Limits::max_depth`).
-constexpr uint64_t kMaxDepth = 100000;
 
 // `!pg.float` kinds (pir::FloatTy).
 constexpr unsigned kF32 = 2, kF64 = 3;
@@ -593,12 +591,18 @@ public:
   }
   // Call fn, whose result has pg type ret. A large result is written by the
   // callee into storage of the caller's.
+  // Every function's last argument is its depth; the callee's is one more.
   Value callFn(OpBuilder &b, Operation *op, Type ret, StringRef fn, ValueRange args) const {
-    if (!large(ret)) return call1(b, op->getLoc(), conv(ret), fn, args);
-    Value s = entryAlloca(b, op, mem(ret));
-    if (!s) return {};
-    SmallVector<Value> all{s};
+    auto self = op->getParentOfType<LLVM::LLVMFuncOp>();
+    if (!self) return {};
+    Location l = op->getLoc();
+    Value depth = b.create<LLVM::AddOp>(l, self.getBody().front().getArguments().back(), cint(b, l, 64, 1));
+    SmallVector<Value> all;
+    if (large(ret)) all.push_back(entryAlloca(b, op, mem(ret)));
     all.append(args.begin(), args.end());
+    all.push_back(depth);
+    if (!large(ret)) return call1(b, l, conv(ret), fn, all);
+    Value s = all.front();
     call(b, op->getLoc(), fn, all);
     return s;
   }
@@ -652,7 +656,7 @@ public:
   std::string callName(Type t) const { return "pg.call." + info_.sumName(t); }
 
   // pg.call.fn<k>(value, args...): call the function a function value holds.
-  // The callee counts the call's depth, so this frame does not.
+  // The depth argument is the callee's: this frame does not count.
   void fnCall(OpBuilder &b, Location l, FnType t) {
     if (!helpers_.insert(callName(t)).second) return;
     Type ret = t.getResult();
@@ -662,6 +666,7 @@ public:
     if (out) params.push_back(ptr());
     params.push_back(conv(t));
     for (Type p : t.getParams()) params.push_back(conv(p));
+    params.push_back(i(64));
     auto f = internal(b, l, callName(t), R, params);
     OpBuilder::InsertionGuard g(b);
     Block *entry = b.createBlock(&f.getBody(), {}, params, SmallVector<Location>(params.size(), l));
@@ -816,7 +821,7 @@ public:
     auto decl = [&](StringRef name, Type ret, ArrayRef<Type> args, bool noreturn) {
       auto f = b.create<LLVM::LLVMFuncOp>(l, name, LLVM::LLVMFunctionType::get(ret, args), LLVM::Linkage::External);
       SmallVector<Attribute> pass;
-      if (noreturn) pass.push_back(b.getStringAttr("noreturn"));
+      if (noreturn) pass.push_back(b.getStringAttr("cold")), pass.push_back(b.getStringAttr("noreturn"));
       pass.push_back(b.getStringAttr("nounwind"));
       f.setPassthroughAttr(b.getArrayAttr(pass));
     };
@@ -836,7 +841,6 @@ public:
     decl("pg_rt_powi", f64, {f64, i(32)}, false);
     decl("pg_rt_powif", f32, {f32, i(32)}, false);
     decl("pg_rt_run", voidTy(), {ptr()}, false);
-    b.create<LLVM::GlobalOp>(l, i(64), /*isConstant=*/false, LLVM::Linkage::External, "pg_rt_depth", Attribute());
     // pg.check*(ok, ...): return when ok, otherwise call the runtime trap.
     auto checker = [&](StringRef name, StringRef rt, ArrayRef<Type> rest) {
       SmallVector<Type> args{i(1)};
@@ -1088,6 +1092,8 @@ public:
     return nm;
   }
 
+  // Functions that compare their depth with the limit (call_depth.hpp).
+  std::set<std::string> checksDepth;
   // Function results (pg types), for calls.
   std::map<std::string, Type> rets;
 
@@ -1113,7 +1119,7 @@ struct Pat : OpConversionPattern<Op> {
   Type conv(Type t) const { return this->getTypeConverter()->convertType(t); }
 };
 
-// func.func -> llvm.func (internal), with the call-depth prologue.
+// func.func -> llvm.func (internal), with the call-depth check.
 struct FuncLowering : Pat<func::FuncOp> {
   using Pat::Pat;
   LogicalResult matchAndRewrite(func::FuncOp f, OpAdaptor, ConversionPatternRewriter &rw) const override {
@@ -1127,6 +1133,7 @@ struct FuncLowering : Pat<func::FuncOp> {
       if (!c) return failure();
       sig.addInputs(k, c);
     }
+    sig.addInputs(lib.i(64));  // its call depth
     Type ret = out ? lib.voidTy() : conv(ft.getResult(0));
     if (!ret) return failure();
     auto lf = rw.create<LLVM::LLVMFuncOp>(f.getLoc(), f.getSymName(),
@@ -1145,12 +1152,11 @@ struct FuncLowering : Pat<func::FuncOp> {
     // Call depth (spec/native.md §4): the interpreter's limit, same message.
     Location l = f.getLoc();
     rw.setInsertionPointToStart(*entry);
-    Value g = rw.create<LLVM::AddressOfOp>(l, lib.ptr(), "pg_rt_depth");
-    Value d = rw.create<LLVM::LoadOp>(l, lib.i(64), g);
-    Value d1 = rw.create<LLVM::AddOp>(l, d, lib.cint(rw, l, 64, 1));
-    rw.create<LLVM::StoreOp>(l, d1, g);
-    Value ok = rw.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::ule, d1, lib.cint(rw, l, 64, kMaxDepth));
-    lib.check(rw, l, ok, "stack overflow (call depth limit reached)");
+    if (lib.checksDepth.count(f.getSymName().str())) {
+      Value ok = rw.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::ule, (*entry)->getArguments().back(),
+                                         lib.cint(rw, l, 64, native::kMaxDepth));
+      lib.check(rw, l, ok, "stack overflow (call depth limit reached)");
+    }
     rw.eraseOp(f);
     return success();
   }
@@ -1501,8 +1507,12 @@ struct SlotLowering : Pat<SlotOp> {
   LogicalResult matchAndRewrite(SlotOp op, OpAdaptor, ConversionPatternRewriter &rw) const override {
     Type et = lib.mem(cast<SlotType>(op.getType()).getElem());
     if (!et) return failure();
-    Value one = lib.cint(rw, op.getLoc(), 64, 1);
-    rw.replaceOpWithNewOp<LLVM::AllocaOp>(op, lib.ptr(), et, one, 0);
+    // Before everything else in the entry block, the call-depth check included:
+    // inlining a check splits the block, and LLVM treats an `alloca` outside
+    // the entry block as a dynamic one.
+    Value slot = lib.entryAlloca(rw, op, et);
+    if (!slot) return failure();
+    rw.replaceOp(op, slot);
     return success();
   }
 };
@@ -1800,9 +1810,6 @@ struct RetLowering : Pat<RetOp> {
       if (!fn) return failure();
       lib.copy(rw, l, fn.getBody().front().getArgument(0), a.getValue(), t);
     }
-    Value g = rw.create<LLVM::AddressOfOp>(l, lib.ptr(), "pg_rt_depth");
-    Value d = rw.create<LLVM::LoadOp>(l, lib.i(64), g);
-    rw.create<LLVM::StoreOp>(l, rw.create<LLVM::SubOp>(l, d, lib.cint(rw, l, 64, 1)), g);
     if (lib.large(t)) rw.replaceOpWithNewOp<LLVM::ReturnOp>(op, ValueRange{});
     else rw.replaceOpWithNewOp<LLVM::ReturnOp>(op, a.getValue());
     return success();
@@ -2058,6 +2065,24 @@ LowerResult lowerToLLVM(ModuleOp mod) {
       }
   }
 
+  {
+    std::map<std::string, size_t> index;
+    for (auto f : mod.getOps<func::FuncOp>()) index.emplace(f.getSymName().str(), index.size());
+    std::vector<std::vector<size_t>> calls(index.size());
+    for (auto f : mod.getOps<func::FuncOp>()) {
+      auto &callees = calls[index[f.getSymName().str()]];
+      for (Block &blk : f.getBody())
+        for (Operation &op : blk) {
+          if (auto c = dyn_cast<CallOp>(op)) callees.push_back(index.at(c.getCallee().str()));
+          if (auto c = dyn_cast<CallIndirectOp>(op))
+            for (const VariantDef &v : info->sum(c.getCallee().getType()).variants) callees.push_back(index.at(v.callee));
+        }
+    }
+    std::vector<bool> check = native::must_check_depth(calls, index.at(entryName));
+    for (auto &[name, k] : index)
+      if (check[k]) lib.checksDepth.insert(name);
+  }
+
   // Blocks no path reaches (the frontend leaves e.g. the failure arm of an
   // irrefutable pattern) can never run; the conversion driver visits only
   // reachable blocks, so they are erased first. They were still checked
@@ -2092,9 +2117,9 @@ LowerResult lowerToLLVM(ModuleOp mod) {
   Value r;
   if (info->large(entryResult)) {
     r = b.create<LLVM::AllocaOp>(l, lib.ptr(), lib.mem(entryResult), lib.cint(b, l, 64, 1), 0);
-    lib.call(b, l, entryName, {r});
+    lib.call(b, l, entryName, {r, lib.cint(b, l, 64, 1)});
   } else {
-    r = lib.call1(b, l, lib.conv(entryResult), entryName, {});
+    r = lib.call1(b, l, lib.conv(entryResult), entryName, {lib.cint(b, l, 64, 1)});
   }
   if (!isUnit(entryResult)) {
     print(lib, b, l, r, entryResult);

@@ -331,9 +331,6 @@ _Noreturn void pg_rt_trap_index(uint64_t len, uint64_t lo, uint64_t hi) {
   exit(101);
 }
 
-/* Active Pegasus frames; every function checks it against the depth limit. */
-uint64_t pg_rt_depth = 0;
-
 /* Stack for the program thread: enough for the depth limit (100 000
  * frames) with room for large frames. Reserved, committed on demand. */
 #define PG_RT_STACK ((size_t)4 << 30)

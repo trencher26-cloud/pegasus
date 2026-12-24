@@ -351,9 +351,9 @@ int main() {
     std::string ir, terr;
     CHECK(pg::translateToLLVMIR(*lm, ir, terr), "the lowered module translates to LLVM IR");
     CHECK(ir.find("define i32 @main()") != std::string::npos, "with the C entry point");
-    CHECK(ir.find("@pg_rt_run") != std::string::npos && ir.find("@pg_rt_depth") != std::string::npos,
-          "running on the runtime's thread, with the call-depth counter");
-    CHECK(ir.find("stack overflow (call depth limit reached)") != std::string::npos, "and its limit");
+    CHECK(ir.find("@pg_rt_run") != std::string::npos, "running on the runtime's thread");
+    CHECK(ir.find("stack overflow (call depth limit reached)") == std::string::npos,
+          "without a depth check: nothing here recurses");
     CHECK(ir.find("@pg.check(") != std::string::npos, "run-time checks go through pg.check");
   }
   {

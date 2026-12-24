@@ -4,6 +4,8 @@
 // Usage: abi_test <valid.pirb> <unsupported.pirb> <bool_eq.pirb>
 #include "pegasus/backend.h"
 
+#include "../src/call_depth.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -81,6 +83,22 @@ int main(int argc, char **argv) {
       EXPECT(emit(d, nullptr, &err) == PEGASUS_ERR_FORMAT, "non-UTF-8 text refused");
       EXPECT(err.find("not UTF-8") != std::string::npos, "UTF-8 message");
     }
+  }
+
+  // Which functions check the call depth (backend/src/call_depth.hpp).
+  {
+    using pegasus::native::must_check_depth;
+    using V = std::vector<bool>;
+    // 0 -> 1 -> 2 and 0 -> 2: no cycle, nothing to check.
+    EXPECT(must_check_depth({{1, 2}, {2}, {}}, 0) == (V{false, false, false}), "no recursion, no check");
+    // 1 <-> 2, and 3 is called from the cycle: all but the entry.
+    EXPECT(must_check_depth({{1, 3}, {2}, {1, 3}, {}}, 0) == (V{false, true, true, true}), "a cycle and what it calls");
+    // The entry calls itself; so does 1, twice.
+    EXPECT(must_check_depth({{0, 1}, {1, 1}}, 0) == (V{true, true}), "a recursive entry");
+    // A chain longer than the limit: only its end can pass it. The longest
+    // path counts, not the first one found.
+    EXPECT(must_check_depth({{1, 3}, {2}, {3}, {}}, 0, 3) == (V{false, false, false, true}), "a long chain");
+    EXPECT(must_check_depth({{1, 3}, {2}, {3}, {}}, 0, 4) == (V{false, false, false, false}), "a chain at the limit");
   }
 
   // Review finding 1 (PIR0.4): `bool` has no ordering. Rewrite the
