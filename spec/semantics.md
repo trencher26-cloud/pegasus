@@ -131,7 +131,7 @@ determined is T050. There are **no implicit conversions** (T001/T002);
 | `& \| ^` | same integer type, or `bool` | that type |
 | `<< >>` | integer, unsigned integer amount | left type |
 | `**` | integer with unsigned exponent; float with integer or same float | base type |
-| `== !=` | same type: numbers, bool, char, str, tuples/arrays of these | bool |
+| `== !=` | same type, which implements `Eq` (§4.9) | bool |
 | `< > <= >=` | same type: numbers, char, str | bool |
 | `&& \|\| !` | bool (`!` on an integer: T092, "use `~`") | bool |
 | unary `-` / `+` / `~` | signed int or float / number / integer | operand type |
@@ -217,6 +217,35 @@ which the compiler accepts only if it always is (§4.4).
 The conversions are found before trait methods, like inherent methods (§4.5).
 The type of `x` must be known (T050): `let x = 5` followed by `x.to_u8()` needs
 `5i32` or an annotation.
+
+### 4.9 Equality
+
+`a == b` needs both operands to have one type that implements the core trait
+
+```
+pub trait Eq {
+    fn eq(self, other: Self) -> bool = self == other
+}
+```
+
+- **Built in** for integers, `f32`, `f64`, `f16`, `bf16`, `bool`, `char` and `str`,
+  and for tuples and arrays whose elements implement it. `core` implements it for
+  `Option<T>` and `Result<T, E>` if their arguments do.
+- **A struct or enum asks for it.** `impl Eq for Point {}` compares every field
+  in declaration order; enums compare the variant first, then the fields of the
+  variant both have. Every part must implement `Eq` (T066 names the one that
+  does not). A generic type states the condition: `impl<T: Eq> Eq for Pair<T> {}`.
+- **An impl with its own `eq` decides for itself**, also where the type is part
+  of another one.
+- `a != b` is always `!(a == b)`; there is no method for it. Comparing stops at
+  the first difference, reads its operands and moves nothing.
+- Raw pointers, function values and regions have no equality.
+- In generic code `==` on `T` needs the bound `T: Eq`.
+- A constant in a pattern compares with `==`, so its type must implement `Eq`.
+
+On floats `Eq` is the IEEE comparison: NaN differs from every value, itself
+included, and `0.0 == -0.0`. So `Eq` means "what `==` says" and does not promise
+that a value equals itself; a struct with a float field inherits this.
 
 ## 5. Patterns
 
@@ -308,6 +337,7 @@ T — types
 | T062 | `inout` argument without `&` |
 | T063 | misplaced `&` / `take` marker |
 | T064 | trait bound not satisfied |
+| T066 | `impl Eq` for a type that is not a struct or enum, or without an `eq` while a part does not implement `Eq` |
 | T065 | function used as a value has `inout`/`own` parameters or a borrowed return (function types carry no modes) |
 | T070 | `break`/`continue` misuse |
 | T071 | invalid `for` range |

@@ -1,0 +1,81 @@
+//@ result: ([true, false, true], [true, false, false], [false, true, true], [true, false, true, true], [true, true, false], (1, 4))
+//@ output: 1
+//@ output: 1
+//@ output: 8
+//@ output: 7
+//@ output: 3
+// `==` on user types (spec/semantics.md §4.9): field by field for an empty
+// `impl Eq`, by the type's own rule otherwise. Comparing moves nothing.
+use std.io
+
+struct Point {
+    x: i32
+    name: str
+}
+impl Eq for Point {}
+
+// Equal ids are equal users, whatever the rest says.
+struct User {
+    id: i32
+    visits: i32
+}
+impl Eq for User {
+    fn eq(self, other: Self) -> bool {
+        io.print(self.id)
+        self.id == other.id
+    }
+}
+
+struct Sample {
+    v: f64
+}
+impl Eq for Sample {}
+
+enum Shape {
+    Empty,
+    Dot(Point),
+    Line { from: Point, to: Point },
+    Owned(User),
+}
+impl Eq for Shape {}
+
+struct Pair<T> {
+    a: T
+    b: T
+}
+impl<T: Eq> Eq for Pair<T> {}
+
+const FIRST: User = User { id: 3, visits: 0 }
+
+fn p(x: i32) -> Point = Point { x, name: "p" }
+fn user(id: i32, visits: i32) -> User = User { id, visits }
+fn same<T: Eq>(a: T, b: T) -> bool = a == b
+
+fn main() -> ([bool; 3], [bool; 3], [bool; 3], [bool; 4], [bool; 3], (i32, i32)) {
+    // The left operand is its value when it was evaluated.
+    var u = user(1, 1)
+    let kept = u == { u = user(2, 2)
+        user(1, 5) }
+    let gone = user(1, 1) != user(1, 9)
+    let nan = Sample { v: 0.0 / 0.0 }
+    let zero = Sample { v: 0.0 }
+    let line = Shape.Line { from: p(1), to: p(2) }
+    let other = Shape.Line { from: p(1), to: p(3) }
+    // The first elements differ, so the second are not compared.
+    let short = Pair { a: user(8, 0), b: user(5, 0) } == Pair { a: user(9, 0), b: user(5, 0) }
+    let by_rule = Shape.Owned(user(7, 0)) == Shape.Owned(user(7, 1))
+    let found = match user(3, 8) {
+        FIRST => 1,
+        _ => 2,
+    }
+    let a = p(4)
+    let still_here = same(a, a) && Some(a.x) == Some(4)
+    (
+        [kept, gone, still_here],
+        [line == line, line == other, line == Shape.Empty],
+        [nan == nan, nan != nan, zero == Sample { v: -0.0 }],
+        [by_rule, short, Shape.Dot(p(1)) == Shape.Dot(p(1)), Shape.Dot(p(1)) != Shape.Empty],
+        [same([p(1), p(2)], [p(1), p(2)]), Pair { a: 1, b: 2 } == Pair { a: 1, b: 2 }, Ok<Point, i32>(p(1)) == Err(1)],
+        (found, a.x),
+    )
+}

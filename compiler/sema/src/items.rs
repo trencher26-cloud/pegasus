@@ -137,6 +137,9 @@ pub struct Sema<'a> {
     pub result: DefId,
     /// `std.io.print`, whose body the compiler supplies.
     pub print: DefId,
+    /// `core.Eq` and its method `eq`.
+    pub eq_trait: DefId,
+    pub eq_method: DefId,
 }
 
 impl<'a> Sema<'a> {
@@ -144,6 +147,8 @@ impl<'a> Sema<'a> {
         let find = |t: &DefTable, n: &str| t.mods[&t.core_root].types[n].def;
         let option = find(&t, "Option");
         let result = find(&t, "Result");
+        let eq_trait = find(&t, "Eq");
+        let eq_method = t.members[&eq_trait][0];
         let io = t.mods[&t.std_root].types["io"].def;
         let print = t.mods[&io].values["print"].def;
         Sema {
@@ -164,6 +169,8 @@ impl<'a> Sema<'a> {
             option,
             result,
             print,
+            eq_trait,
+            eq_method,
         }
     }
 
@@ -1339,6 +1346,134 @@ impl<'a> Sema<'a> {
         }
     }
 
+    /// `impl Eq` is for structs and enums, and without an `eq` of its own it
+    /// needs `Eq` for everything the type contains.
+    pub fn check_eq_impls(&mut self) {
+        for imp in self
+            .trait_impls
+            .get(&self.eq_trait)
+            .cloned()
+            .unwrap_or_default()
+        {
+            let st = self.impls[&imp].self_ty.clone();
+            let (file, span) = (self.def(imp).file, self.def(imp).span);
+            let Ty::Adt(d, args) = st else {
+                if !st.has_error() {
+                    let t = self.ty_str(&st);
+                    let why = match st {
+                        Ty::Param(_) => "every type",
+                        _ => "a type whose equality is built in or does not exist",
+                    };
+                    self.err(
+                        "T066",
+                        file,
+                        span,
+                        format!("`impl Eq` is for structs and enums; `{t}` is {why}"),
+                    );
+                }
+                continue;
+            };
+            let own = self.t.members.get(&imp).cloned().unwrap_or_default();
+            if own.iter().any(|&m| self.def(m).name == "eq") {
+                continue;
+            }
+            let g = self.generics_of(imp);
+            let bounds = crate::typeck::close_bounds(self, g.bounds.clone());
+            for (what, t) in self.parts(d, &args) {
+                if t.has_error() {
+                    continue;
+                }
+                if let Some(gap) = self.eq_gap(&bounds, &t) {
+                    let (a, n) = (self.ty_str(&t), self.def(d).name.clone());
+                    let why = self.eq_advice(&gap);
+                    self.err(
+                        "T066",
+                        file,
+                        span,
+                        format!("`impl Eq for {n}` without an `eq` compares every field, but {what} has type `{a}`: {why}"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every field of a struct or enum: how to call it in a message, and its
+    /// type for these generic arguments.
+    pub fn parts(&mut self, d: DefId, args: &[Ty]) -> Vec<(String, Ty)> {
+        let a = self.adt(d);
+        let mut out: Vec<(String, Ty)> = Vec::new();
+        match &a.kind {
+            AdtKind::Struct(fs) => out.extend(
+                fs.iter()
+                    .map(|f| (format!("field `{}`", f.name), f.ty.clone())),
+            ),
+            AdtKind::Enum(vs) => {
+                for (v, shape) in vs {
+                    let n = self.def(*v).name.clone();
+                    match shape {
+                        VariantShape::Unit => {}
+                        VariantShape::Tuple(ts) => {
+                            out.extend(ts.iter().map(|t| (format!("variant `{n}`"), t.clone())))
+                        }
+                        VariantShape::Struct(fs) => out.extend(fs.iter().map(|f| {
+                            (format!("field `{}` of variant `{n}`", f.name), f.ty.clone())
+                        })),
+                    }
+                }
+            }
+        }
+        for (_, t) in &mut out {
+            *t = t.subst(&a.params, args);
+        }
+        out
+    }
+
+    /// The innermost part of `t` that keeps it from being compared, if any.
+    pub fn eq_gap(&mut self, bounds: &[Bound], t: &Ty) -> Option<Ty> {
+        if self.implements(bounds, t, self.eq_trait, &[], 0) {
+            return None;
+        }
+        let inside = match t {
+            Ty::Tuple(v) => v.clone(),
+            Ty::Array(e, _) => vec![(**e).clone()],
+            // An impl for this struct or enum exists: its arguments are at fault.
+            Ty::Adt(d, args) => {
+                let imps = self.trait_impls.get(&self.eq_trait).cloned();
+                let some = imps
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|i| matches!(&self.impls[i].self_ty, Ty::Adt(e, _) if e == d));
+                if some {
+                    args.clone()
+                } else {
+                    vec![]
+                }
+            }
+            _ => vec![],
+        };
+        for x in inside {
+            if matches!(x, Ty::Const(_)) {
+                continue;
+            }
+            if let Some(g) = self.eq_gap(bounds, &x) {
+                return Some(g);
+            }
+        }
+        Some(t.clone())
+    }
+
+    /// What to do about a type without `Eq`.
+    pub fn eq_advice(&self, t: &Ty) -> String {
+        let n = self.ty_str(t);
+        match t {
+            Ty::Adt(..) => format!(
+                "`{n}` does not implement `Eq` (add `impl Eq for {n} {{}}` to compare its fields)"
+            ),
+            Ty::Param(_) => format!("`{n}` needs the bound `{n}: Eq`"),
+            _ => format!("values of type `{n}` cannot be compared"),
+        }
+    }
+
     /// Duplicate inherent methods, overlapping trait impls, and trait
     /// conformance of each impl.
     pub fn check_impls(&mut self) {
@@ -1661,6 +1796,27 @@ impl<'a> Sema<'a> {
                 }
                 Ty::Array(e, _) => return self.implements(bounds, e, tr, args, depth + 1),
                 _ => {}
+            }
+        }
+        // `Eq` is built in for the same types except pointers and regions
+        // (spec/semantics.md §4.9).
+        if tr == self.eq_trait {
+            match ty {
+                Ty::Int(_)
+                | Ty::Float(_)
+                | Ty::Bool
+                | Ty::Char
+                | Ty::Str
+                | Ty::Never
+                | Ty::Error => return true,
+                Ty::Tuple(v) => {
+                    return v
+                        .iter()
+                        .all(|x| self.implements(bounds, x, tr, args, depth + 1))
+                }
+                Ty::Array(e, _) => return self.implements(bounds, e, tr, args, depth + 1),
+                Ty::Adt(..) => {}
+                _ => return false,
             }
         }
         for imp in self.trait_impls.get(&tr).cloned().unwrap_or_default() {

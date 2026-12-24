@@ -1,0 +1,40 @@
+// `Eq` through generics, `Option`, `Result`, tuples and arrays.
+struct Id {
+    n: u32
+}
+impl Eq for Id {}
+
+struct Tagged<T> {
+    value: T
+    note: str
+}
+impl<T: Eq> Eq for Tagged<T> {
+    fn eq(self, other: Self) -> bool = self.value == other.value
+}
+
+fn count<T: Eq, const N: usize>(xs: [T; N], x: T) -> usize {
+    var n: usize = 0
+    for i in 0..xs.len { if xs[i] == x { n += 1 } }
+    n
+}
+
+fn differ<T, E>(a: Result<Option<T>, E>, b: Result<Option<T>, E>) -> bool where T: Eq, E: Eq = a != b
+
+// A program's own trait named `Eq` is that trait.
+mod inner {
+    pub trait Eq {
+        fn eq(self, other: Self) -> i32
+    }
+    impl Eq for u8 {
+        fn eq(self, other: Self) -> i32 = 5
+    }
+    pub fn five() -> i32 = 1u8.eq(2u8)
+}
+
+fn main() -> bool {
+    let ids = [Id { n: 1 }, Id { n: 2 }, Id { n: 1 }]
+    let t = (Tagged { value: Id { n: 1 }, note: "a" }, [Some(1), None])
+    let u = (Tagged { value: Id { n: 1 }, note: "b" }, [Some(1), None])
+    let d = differ(Ok<Option<Id>, str>(Some(Id { n: 1 })), Err("x"))
+    count(ids, Id { n: 1 }) == 2 && t == u && d && inner.five() == 5
+}

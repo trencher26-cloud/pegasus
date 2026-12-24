@@ -1,0 +1,54 @@
+// `==` needs `Eq`, which a type gets only by asking for it.
+struct Plain {
+    x: i32
+}
+struct Holder {
+    a: i32
+    p: [Plain; 2]
+}
+impl Eq for Holder {} // error: T066
+enum Either {
+    Left(fn(i32) -> i32),
+    Right,
+}
+impl Eq for Either {} // error: T066
+enum Named {
+    One { p: Plain },
+}
+impl Eq for Named {} // error: T066
+struct Box1<T> {
+    v: T
+}
+impl<T> Eq for Box1<T> {} // error: T066
+struct Odd {
+    x: i32
+}
+impl Eq for Odd {
+    fn ne(self, other: Self) -> bool = true // error: T033
+}
+impl Eq for Odd {} // error: T031
+impl Eq for i32 {} // error: T066
+impl Eq for (i32, bool) {} // error: T066
+
+struct Generic<T> {
+    v: T
+}
+impl<T: Eq> Eq for Generic<T> {}
+
+const ONE: Plain = Plain { x: 1 }
+
+fn unbound<T>(a: T, b: T) -> bool = a == b // error: T003
+fn needs<T: Eq>(a: T) {}
+
+fn errors(p: Plain, f: fn(i32) -> i32) {
+    let a = p == p // error: T003
+    let b = Some((1, p)) != None // error: T003
+    let c = Generic { v: 1 } == Generic { v: 1 }
+    let d = Generic { v: ONE } == Generic { v: ONE } // error: T003
+    let e = f == f // error: T003
+    needs(ONE) // error: T064
+    match ONE {
+        ONE => {} // error: T003
+        _ => {}
+    }
+}
