@@ -36,12 +36,16 @@ pub struct Lowerer<'s, 'a> {
     wrappers: HashMap<FuncId, FuncId>,
 }
 
+/// The largest `in` parameter passed as its value, in scalars (spec/pir.md §2.1).
+const BY_VALUE_SCALARS: usize = 2;
+
 /// Parameter passing in PIR (spec/pir.md §2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PMode {
-    /// `own` parameters, extern functions and closures: the value itself.
+    /// `own` and small Copy `in` parameters, extern functions and closures:
+    /// the value itself.
     Value,
-    /// `in`: a shared reference to the caller's place.
+    /// Other `in` parameters: a shared reference to the caller's place.
     Shared,
     /// `inout`: an exclusive reference to the caller's place.
     Excl,
@@ -269,20 +273,22 @@ impl<'s, 'a> Lowerer<'s, 'a> {
         }
         let sig = self.s.sig(d);
         let is_extern = self.s.def(d).kind == DefKind::ExternFn;
-        let pmodes: Vec<PMode> = sig
-            .inputs
-            .iter()
-            .map(|p| match p.mode {
+        let mut pmodes: Vec<PMode> = Vec::new();
+        let mut params: Vec<Type> = Vec::new();
+        for p in &sig.inputs {
+            let ht = p.ty.subst(&sig.generics, &args);
+            let t = self.ty(&ht);
+            let m = match p.mode {
                 _ if is_extern => PMode::Value,
                 pegasus_sema::items::Mode::Own => PMode::Value,
+                // A borrowed result may point into any `in` parameter.
+                pegasus_sema::items::Mode::In if !sig.ret_borrow && self.by_value(&ht, &t) => {
+                    PMode::Value
+                }
                 pegasus_sema::items::Mode::In => PMode::Shared,
                 pegasus_sema::items::Mode::Inout => PMode::Excl,
-            })
-            .collect();
-        let mut params: Vec<Type> = Vec::new();
-        for (p, m) in sig.inputs.iter().zip(&pmodes) {
-            let t = p.ty.subst(&sig.generics, &args);
-            let t = self.ty(&t);
+            };
+            pmodes.push(m);
             params.push(match m {
                 PMode::Value => t,
                 PMode::Shared => Type::Ref {
@@ -347,6 +353,42 @@ impl<'s, 'a> Lowerer<'s, 'a> {
             self.queue.push(Job::Fn(fid, d, args));
         }
         fid
+    }
+
+    /// Is an `in` parameter of this type passed as its value? For a small
+    /// Copy type nobody can tell: the callee cannot write an `in` parameter,
+    /// and nothing else can write the caller's place during the call. (While
+    /// the *arguments* are evaluated something can: see `call_direct`.)
+    fn by_value(&mut self, ht: &Ty, t: &Type) -> bool {
+        pegasus_sema::purm::is_copy_concrete(self.s, ht)
+            && self.scalars(t).is_some_and(|n| n <= BY_VALUE_SCALARS)
+    }
+
+    /// How many scalars a value of type `t` consists of; None if it holds an
+    /// array (indexing wants memory) or more than `BY_VALUE_SCALARS`.
+    fn scalars(&self, t: &Type) -> Option<usize> {
+        let parts: Vec<&Type> = match t {
+            Type::Str => return Some(2),
+            Type::Tuple(v) => v.iter().collect(),
+            Type::Struct(s) => {
+                let d = &self.m.structs[*s as usize];
+                d.fields.iter().map(|f| &f.1).collect()
+            }
+            Type::Enum(e) => {
+                let d = &self.m.enums[*e as usize];
+                d.variants.iter().flat_map(|v| &v.1).collect()
+            }
+            Type::Array(..) | Type::Fn(..) | Type::Ref { .. } => return None,
+            _ => return Some(1),
+        };
+        let mut n = usize::from(matches!(t, Type::Enum(_)));
+        for p in parts {
+            n += self.scalars(p)?;
+            if n > BY_VALUE_SCALARS {
+                return None;
+            }
+        }
+        Some(n)
     }
 
     /// A by-value entry point for `f`, so it can be a function value
@@ -1133,13 +1175,42 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
         let gargs: Vec<Ty> = gargs.iter().map(|t| self.subst_ty(t)).collect();
         let f = self.l.func(d, gargs);
         let modes = self.l.modes.get(&f).cloned().unwrap_or_default();
+        let is_extern = self.l.s.def(d).kind == DefKind::ExternFn;
+        let sig = self.l.s.sig(d);
+        let ins = sig
+            .inputs
+            .iter()
+            .map(|p| !is_extern && p.mode == pegasus_sema::items::Mode::In);
+        let ins: Vec<bool> = ins.collect();
         let mut vs = Vec::new();
+        let mut late = Vec::new();
         for (i, a) in args.iter().enumerate() {
             vs.push(match modes.get(i).copied().unwrap_or(PMode::Value) {
+                // An `in` argument is the caller's place, whose value the
+                // callee sees as of the call: if a later argument might write
+                // it, take the place now and read it after them all.
+                PMode::Value
+                    if ins.get(i) == Some(&true)
+                        && (Self::is_place(a) || self.is_ref_call(a))
+                        && !args[i + 1..].iter().all(Self::pure) =>
+                {
+                    late.push(i);
+                    self.borrow_arg(a, false)?
+                }
                 PMode::Value => self.expr(a)?,
                 PMode::Shared => self.borrow_arg(a, false)?,
                 PMode::Excl => self.borrow_arg(a, true)?,
             });
+        }
+        for i in late {
+            let t = self.sty(&args[i].ty);
+            vs[i] = self.val(
+                InstKind::LoadRef {
+                    r: vs[i],
+                    path: vec![],
+                },
+                t,
+            );
         }
         let rt = self.l.m.funcs[f as usize].ret.clone();
         let r = self.val(InstKind::Call { f, args: vs }, rt.clone());

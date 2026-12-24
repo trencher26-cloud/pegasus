@@ -53,6 +53,7 @@ ALLOWED = {
     "places": {"match"},
     "div128": {"match"},
     "depth": {"match"},
+    "calls": {"match"},
     "large": {"match"},
     "mutated": {"match", "unsupported", "step-limit", "no-main"},
 }
@@ -73,8 +74,8 @@ class Runner:
         os.makedirs(self.dir, exist_ok=True)
         self.n = 0
 
-    def compare(self, path):
-        """Returns (status, detail): 'match', 'unsupported' (both backends refuse it), 'step-limit'
+    def compare(self, path, want=None):
+        """`want` is the output the interpreter must give, if known. Returns (status, detail): 'match', 'unsupported' (both backends refuse it), 'step-limit'
         (the interpreter's guard stopped it), 'no-main', 'rejected' or 'MISMATCH'."""
         self.n += 1
         i = subprocess.run([self.a.pegasus, "run", path], capture_output=True, encoding="utf-8", timeout=120)
@@ -86,6 +87,8 @@ class Runner:
             # The step limit guards the interpreter only; it is not language
             # semantics, and native code has no such limit (spec/native.md §5).
             return "step-limit", ""
+        if want is not None and (i.returncode, i.stdout.strip()) != (0, want):
+            return "MISMATCH", f"interpreter: exit {i.returncode} stdout {i.stdout.strip()[:300]!r} {i.stderr.strip()[:200]}, expected {want}"
         first = lambda s: s.splitlines()[0] if s else ""
         results = {}
         for be in self.backends:
@@ -268,17 +271,20 @@ def str_program(r):
             f"mk({r.randint(0, 2)}, {a[5]}), ({a[1]}, 1) == ({a[2]}, 1), ({a[4]}, 1) != ({a[4]}, 1), k({r.choice(['true', 'false'])}))\n}}\n")
 
 
-def depth_program(r):
+def depth_program(r, kind=None, over=None):
     """Recursion that ends within a few frames of the call-depth limit, on
     either side of it, through every kind of call: direct, mutual, by function
-    value, below plain functions and with plain functions below it."""
+    value, below plain functions and with plain functions below it. Given
+    `kind` and `over`, the deepest call is `over` frames past the limit
+    (before rounding to whole levels)."""
     limit = 100000
     above = r.randint(0, 3)  # plain functions between `main` and the recursion
     below = r.randint(0, 3)  # plain functions called at its end
-    kind = r.choice(["self", "tail", "mutual", "value", "closure", "large", "twice"])
-    per = 2 if kind in ("mutual", "value", "closure") else 1  # frames per level
-    # main + above + recursion (levels n .. 0) + below, a few frames around the limit
-    n = (limit - 1 - above - below + r.randint(-3, 3)) // per - 1
+    kind = kind or r.choice(DEPTH_KINDS)
+    over = r.randint(-3, 4) if over is None else over
+    per = {"mutual": 2, "closure": 2, "value": 3}.get(kind, 1)  # frames per level
+    # main + above + n levels + the last call + below: a few frames around the limit
+    n = round((limit + over - 2 - above - below) / per)
     src = ["fn low0(x: u64) -> u64 = x +% 7\n"]
     src += [f"fn low{k}(x: u64) -> u64 = low{k - 1}(x) ^ {k}\n" for k in range(1, 4)]
     end = f"low{below - 1}(acc)" if below else "acc"
@@ -298,7 +304,6 @@ def depth_program(r):
                    f"fn rec(n: u64, acc: u64) -> u64 = if n == 0 {{ {end} }} else {{ via(down, n) ^ acc }}\n"
                    f"fn down(n: u64) -> u64 = rec1(n - 1)\nfn rec1(n: u64) -> u64 = rec(n, n)\n")
         src[-1] = src[-1].replace("rec1(n - 1)\nfn rec1(n: u64) -> u64 = rec(n, n)", "rec(n - 1, n)")
-        n = (limit - 1 - above - below + r.randint(-4, 4)) // 3 - 1
     elif kind == "closure":
         src.append(f"fn rec(n: u64, acc: u64) -> u64 {{\n    if n == 0 {{ return {end} }}\n    let k = {step}\n"
                    f"    let f = (m) => rec(m, k)\n    f(n - 1) ^ 5\n}}\n")
@@ -311,6 +316,9 @@ def depth_program(r):
     call = f"top{above - 1}({n})" if above else f"rec({n}, 1)"
     src.append(f"fn main() -> (u64, u64) = (low2(5), {call})\n")
     return "\n".join(src)
+
+
+DEPTH_KINDS = ["self", "tail", "mutual", "value", "closure", "large", "twice"]
 
 
 def div_program(r):
@@ -693,6 +701,152 @@ class Gen:
         return "\n".join(src)
 
 
+def call_program(r):
+    """Calls whose later arguments write what earlier ones name. Returns the
+    program and its answer, worked out here from the rule of spec/pir.md
+    (§2.1), so that a mistake of the frontend, which the interpreter and both
+    backends would share, shows as well: arguments are evaluated left to
+    right; an `in` argument that is a place, or a borrowed result, is chosen
+    then and read when the call starts; any other argument, and every argument
+    of a call through a function value, is read as it is evaluated."""
+    M = 1 << 64
+    st = {"x": 0, "y": 0, "i": 0, "p": [0, 0], "a": [0, 0, 0], "s": [0, 0, 0], "e": 0, "t": ""}
+    text = ["ab", "cde", "", "fghi"]
+    n = lambda: r.randint(0, 9)
+
+    def lval():
+        """(source, reader made when the place is evaluated)"""
+        c = r.randrange(6)
+        if c < 2:
+            k = "xy"[c]
+            return k, lambda: (lambda: st[k])
+        if c == 2:
+            j = r.randrange(2)
+            return f"p.{j}", lambda: (lambda: st["p"][j])
+        if c == 3:
+            j = r.randrange(3)
+            return f"s.{'uvw'[j]}", lambda: (lambda: st["s"][j])
+
+        def elem():
+            j = st["i"]
+            return lambda: st["a"][j]
+        return "a[i]", elem
+
+    def writes():
+        out, acts = [], []
+        for _ in range(r.randint(1, 3)):
+            c, v = r.randrange(8), n()
+            if c < 2:
+                k = "xy"[c]
+                out.append(f"{k} = {v}"), acts.append(lambda k=k, v=v: st.__setitem__(k, v))
+            elif c == 2:
+                j = r.randrange(2)
+                out.append(f"p.{j} = {v}"), acts.append(lambda j=j, v=v: st["p"].__setitem__(j, v))
+            elif c == 3:
+                j = r.randrange(3)
+                out.append(f"s.{'uvw'[j]} = {v}"), acts.append(lambda j=j, v=v: st["s"].__setitem__(j, v))
+            elif c == 4:
+                out.append(f"a[i] = {v}"), acts.append(lambda v=v: st["a"].__setitem__(st["i"], v))
+            elif c == 5:
+                out.append(f"i = {v % 3}"), acts.append(lambda v=v: st.__setitem__("i", v % 3))
+            elif c == 6:
+                out.append(f"e = Option.Some({v})"), acts.append(lambda v=v: st.__setitem__("e", v))
+            else:
+                w = r.choice(text)
+                out.append(f't = "{w}"'), acts.append(lambda w=w: st.__setitem__("t", w))
+        return out, acts
+
+    def arg(ty, d):
+        """(source, evaluate): evaluate() returns the reader to call when the call starts."""
+        if ty == "u64":
+            c = r.random()
+            if c < 0.4:
+                return lval()
+            if c < 0.5:
+                (l, f), v = lval(), n()
+                return f"{l} +% {v}", lambda: (lambda x: lambda: x)((f()() + v) % M)
+            if c < 0.6:
+                j = r.randrange(3)
+                return f"at(a, {j})", lambda: (lambda: st["a"][j])
+            if c < 0.7:
+                v = n()
+
+                def bump():
+                    st["x"] = (st["x"] + v) % M
+                    x = st["x"]
+                    return lambda: x
+                return f"bump(&x, {v})", bump
+            if c < 0.8 and d < 2:
+                return call(d + 1)
+            out, acts = writes()
+            l, f = lval()
+
+            def block():
+                for a in acts:
+                    a()
+                x = f()()
+                return lambda: x
+            return "{ " + "\n        ".join(out) + f"\n        {l} }}", block
+        if ty == "pair":
+            return "p", lambda: (lambda: list(st["p"]))
+        if ty == "opt":
+            return "e", lambda: (lambda: st["e"])
+        if ty == "str":
+            return "t", lambda: (lambda: st["t"])
+        if ty == "S":
+            return "s", lambda: (lambda: list(st["s"]))
+        return "a", lambda: (lambda: list(st["a"]))
+
+    FS = {"f3": (["u64", "u64", "u64"], lambda a, b, c: a * 101 + b * 10007 + c),
+          "fp": (["pair", "u64", "S"], lambda p, b, s: p[0] * 3 + p[1] * 1009 + b * 100003 + s[0] + s[2] * 11),
+          "fe": (["opt", "u64", "u64"], lambda e, b, c: e * 7 + b * 509 + c * 65537),
+          "ft": (["str", "arr", "u64"], lambda t, a, c: (1 if t == "ab" else 2 if t < "d" else 3) * 13 + a[0] + a[1] * 17 + a[2] * 257 + c * 4099),
+          "s.m": (["u64", "u64"], lambda s, a, b: s[0] + s[1] * 19 + s[2] * 523 + a * 8191 + b),
+          "h": (["u64", "u64", "u64"], lambda a, b, c: a * 101 + b * 10007 + c),
+          "g": (["u64", "u64"], lambda a, b: a * 31 + b)}
+
+    def call(d):
+        name = r.choice(list(FS))
+        tys, body = FS[name]
+        args = [arg(t, d) for t in tys]
+
+        def ev():
+            got = [lambda: list(st["s"])] if name == "s.m" else []
+            for _, f in args:
+                v = f()
+                if name == "h":
+                    x = v()
+                    v = lambda x=x: x
+                got.append(v)
+            x = body(*[g() for g in got]) % M
+            return lambda: x
+        return f"{name}({', '.join(a for a, _ in args)})", ev
+
+    st.update(x=n(), y=n(), i=r.randrange(3), p=[n(), n()], a=[n(), n(), n()], s=[n(), n(), n()], e=n(), t=r.choice(text))
+    init = (f"    var x: u64 = {st['x']}\n    var y: u64 = {st['y']}\n    var i: usize = {st['i']}\n"
+            f"    var p: (u64, u64) = ({st['p'][0]}, {st['p'][1]})\n    var a: [u64; 3] = {st['a']}\n"
+            f"    var s = S {{ u: {st['s'][0]}, v: {st['s'][1]}, w: {st['s'][2]} }}\n"
+            f"    var e: Option<u64> = Option.Some({st['e']})\n    var t = \"{st['t']}\"\n    let h = f3\n    var acc: u64 = 0\n")
+    body = ""
+    acc = 0
+    for _ in range(r.randint(4, 8)):
+        src, ev = call(0)
+        acc = (acc * 1000003 + ev()()) % M
+        body += f"    let r{len(body)} = {src}\n    acc = acc *% 1000003 +% r{len(body)}\n"
+    src = ("struct S {\n    u: u64\n    v: u64\n    w: u64\n}\nimpl Copy for S {}\nimpl S {\n"
+           "    fn m(self, a: u64, b: u64) -> u64 = self.u +% self.v *% 19 +% self.w *% 523 +% a *% 8191 +% b\n}\n"
+           "fn f3(a: u64, b: u64, c: u64) -> u64 = a *% 101 +% b *% 10007 +% c\n"
+           "fn fp(p: (u64, u64), b: u64, s: S) -> u64 = p.0 *% 3 +% p.1 *% 1009 +% b *% 100003 +% s.u +% s.w *% 11\n"
+           "fn fe(e: Option<u64>, b: u64, c: u64) -> u64 = (match e { Some(v) => v, None => 0 }) *% 7 +% b *% 509 +% c *% 65537\n"
+           "fn ft(t: str, a: [u64; 3], c: u64) -> u64 = (if t == \"ab\" { 1u64 } else if t < \"d\" { 2u64 } else { 3u64 }) *% 13 +% a[0] +% a[1] *% 17 +% a[2] *% 257 +% c *% 4099\n"
+           "fn g<T: Copy>(a: T, b: u64) -> u64 where T: Num1 = a.n() *% 31 +% b\n"
+           "trait Num1 {\n    fn n(self) -> u64\n}\nimpl Num1 for u64 {\n    fn n(self) -> u64 = self\n}\n"
+           "fn at(a: [u64; 3], j: usize) -> in u64 = a[j]\n"
+           "fn bump(x: inout u64, by: u64) -> u64 {\n    x = x +% by\n    x\n}\n"
+           f"fn main() -> u64 {{\n{init}{body}    acc\n}}\n")
+    return src, str(acc)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("pegasus")
@@ -705,6 +859,7 @@ def main():
     ap.add_argument("--places", type=int, default=0)
     ap.add_argument("--div128", type=int, default=0)
     ap.add_argument("--depth", type=int, default=0)
+    ap.add_argument("--calls", type=int, default=0)
     ap.add_argument("--large", type=int, default=0)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--clang", default="clang")
@@ -760,12 +915,21 @@ def main():
         open(p, "w", encoding="utf-8").write(src)
         st, d = run.compare(p)
         tally("div128", st, d, f"div{k}", src)
+    # The first programs cover every kind of recursion at most `per` frames
+    # below and above the limit; the rest are random.
+    grid = [(kind, over) for over in (0, 1, -2, 3) for kind in DEPTH_KINDS]
     for k in range(a.depth):
-        src = depth_program(r)
+        src = depth_program(r, *(grid[k] if k < len(grid) else (None, None)))
         p = os.path.join(work, f"dep{k}.peg")
         open(p, "w", encoding="utf-8").write(src)
         st, d = run.compare(p)
         tally("depth", st, d, f"dep{k}", src)
+    for k in range(a.calls):
+        src, want = call_program(r)
+        p = os.path.join(work, f"call{k}.peg")
+        open(p, "w", encoding="utf-8").write(src)
+        st, d = run.compare(p, want)
+        tally("calls", st, d, f"call{k}", src)
     for k in range(a.large):
         src = large_program(r)
         p = os.path.join(work, f"lrg{k}.peg")
