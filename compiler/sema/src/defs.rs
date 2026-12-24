@@ -148,6 +148,9 @@ pub struct DefTable<'a> {
     pub traits: Vec<DefId>,
     pub prims: HashMap<String, DefId>,
     pub core_root: DefId,
+    pub std_root: DefId,
+    /// The file of the package `std`: always the last one.
+    pub std_file: FileId,
     pub root: DefId,
     imports: Vec<Import>,
     globs: Vec<Glob>,
@@ -181,6 +184,8 @@ impl<'a> DefTable<'a> {
             traits: Vec::new(),
             prims: HashMap::new(),
             core_root: 0,
+            std_root: 0,
+            std_file: files.len() as FileId - 1,
             root: 0,
             imports: Vec::new(),
             globs: Vec::new(),
@@ -200,7 +205,8 @@ impl<'a> DefTable<'a> {
             });
             t.prims.insert(p.to_string(), d);
         }
-        for (file, name) in [(0u32, "core"), (1u32, "<root>")] {
+        let std_file = t.std_file;
+        for (file, name) in [(0u32, "core"), (std_file, "std"), (1u32, "<root>")] {
             let root = t.add(Def {
                 kind: DefKind::Mod,
                 name: name.to_string(),
@@ -224,6 +230,8 @@ impl<'a> DefTable<'a> {
             );
             if file == 0 {
                 t.core_root = root;
+            } else if file == std_file {
+                t.std_root = root;
             } else {
                 t.root = root;
             }
@@ -493,6 +501,21 @@ impl<'a> DefTable<'a> {
         )
     }
 
+    /// The root module of a built-in package. A path uses it if the current
+    /// package has no item of that name.
+    pub fn builtin_package(&self, name: &str) -> Option<DefId> {
+        match name {
+            "core" => Some(self.core_root),
+            "std" => Some(self.std_root),
+            _ => None,
+        }
+    }
+
+    /// Is this file part of the compiler (`core`, `std`)?
+    pub fn is_builtin_file(&self, file: FileId) -> bool {
+        file == 0 || file == self.std_file
+    }
+
     /// Unqualified lookup in module `m`: the module's own items and imports,
     /// then glob imports, then the prelude, then primitive types.
     pub fn lookup(&self, m: DefId, name: &str, type_ns: bool) -> Lookup {
@@ -585,8 +608,10 @@ impl<'a> DefTable<'a> {
                     ))
                 }
                 Err(_) => return Err(("R005", format!("`{first}` is ambiguous"))),
-                Ok(None) if first == "core" => cur = self.core_root,
-                Ok(None) => return Ok(None),
+                Ok(None) => match self.builtin_package(first) {
+                    Some(p) => cur = p,
+                    None => return Ok(None),
+                },
             }
         }
         for s in &segs[1..] {
@@ -642,9 +667,9 @@ impl<'a> DefTable<'a> {
                     // `use x`: a top-level item of the package (or core).
                     let root = self.mods[&imp.module].package_root;
                     let mut per = self.ns_of(root, last)?;
-                    if per.ty.is_none() && per.value.is_none() && last == "core" {
-                        per.ty = Some(Binding {
-                            def: self.core_root,
+                    if per.ty.is_none() && per.value.is_none() {
+                        per.ty = self.builtin_package(last).map(|def| Binding {
+                            def,
                             is_pub: true,
                             file: imp.file,
                             span: imp.span,
@@ -761,7 +786,7 @@ impl<'a> DefTable<'a> {
         let first = &imp.path[0];
         if first == "std" {
             return Some(format!(
-                "unresolved import `{}`: the standard library does not exist yet",
+                "unresolved import `{}`: the standard library has only `std.io.print` so far",
                 imp.path.join(".")
             ));
         }
@@ -867,6 +892,7 @@ pub fn load_package(
             format!("cannot read the package root file `{root_file}`"),
         );
         files.push(SourceFile::parse(root_file.to_string(), Vec::new()));
+        files.push(std_file());
         return (files, map);
     };
     files.push(SourceFile::parse(root_file.to_string(), src));
@@ -929,7 +955,16 @@ pub fn load_package(
             work.push((nid, nd));
         }
     }
+    files.push(std_file());
     (files, map)
+}
+
+/// The package `std`, always the last file.
+fn std_file() -> SourceFile {
+    SourceFile::parse(
+        "<std>".to_string(),
+        crate::source::STD_SRC.as_bytes().to_vec(),
+    )
 }
 
 fn collect_mod_decls(

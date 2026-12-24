@@ -366,6 +366,14 @@ LogicalResult CmpOp::verify() {
   return success();
 }
 
+LogicalResult PrintOp::verify() {
+  Type t = getOperand().getType();
+  auto f = dyn_cast<FloatType>(t);
+  if (!isa<StrType, CharType, BoolType, IntType>(t) && !(f && (f.getKind() == 2 || f.getKind() == 3)))
+    return emitOpError("print takes a string, char, bool, integer, f32 or f64");
+  return success();
+}
+
 LogicalResult ConvOp::verify() {
   for (Type t : {getOperand().getType(), getResult().getType()}) {
     auto f = dyn_cast<FloatType>(t);

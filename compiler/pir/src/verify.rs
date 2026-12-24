@@ -301,7 +301,10 @@ fn uses(k: &InstKind) -> Vec<ValueId> {
     match k {
         InstKind::Const(_) | InstKind::Move { .. } | InstKind::Drop { .. } => vec![],
         InstKind::Bin { a, b, .. } | InstKind::Cmp { a, b, .. } => vec![*a, *b],
-        InstKind::Un { a, .. } | InstKind::Cast { a, .. } | InstKind::Conv { a, .. } => {
+        InstKind::Un { a, .. }
+        | InstKind::Cast { a, .. }
+        | InstKind::Conv { a, .. }
+        | InstKind::Print { a } => {
             vec![*a]
         }
         InstKind::Load { path, .. } => path
@@ -412,6 +415,18 @@ fn inst_type(m: &Module, f: &Func, k: &InstKind) -> Result<Option<Type>, String>
                 return Err(format!("{op:?} is not defined on this operand type"));
             }
             Type::Bool
+        }
+        InstKind::Print { a } => {
+            let t = ty(*a)?;
+            let half = matches!(t, Type::Float(FloatTy::F16 | FloatTy::Bf16));
+            let basic = matches!(
+                t,
+                Type::Str | Type::Bool | Type::Char | Type::Int(_) | Type::Float(_)
+            );
+            if !basic || half {
+                return Err("print is not defined on this type".into());
+            }
+            return Ok(None);
         }
         InstKind::Conv { a, to } => {
             let number = |t: &Type| {

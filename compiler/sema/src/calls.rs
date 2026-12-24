@@ -39,8 +39,7 @@ impl<'s, 'a> Cx<'s, 'a> {
                         );
                         Some(PathRes::Err)
                     }
-                    Ok(None) if n == "core" => Some(PathRes::Module(self.s.t.core_root)),
-                    Ok(None) => None,
+                    Ok(None) => self.s.t.builtin_package(n).map(PathRes::Module),
                 }
             }
             AE::SelfValue(s) if s == "Self" => {

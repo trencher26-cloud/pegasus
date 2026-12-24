@@ -4,6 +4,7 @@
 
 use crate::ir::*;
 use pegasus_sema::ty::{FloatTy, IntTy};
+use std::io::Write;
 use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -107,13 +108,25 @@ pub struct Interp<'m> {
     steps: u64,
     limits: Limits,
     next_frame: u64,
+    /// Standard output: what `print` writes to.
+    out: Box<dyn Write + 'm>,
 }
+
+/// The message of the trap when standard output cannot be written to.
+pub const WRITE_FAILED: &str = "cannot write to standard output";
 
 type R<T> = Result<T, String>;
 
 impl<'m> Interp<'m> {
+    /// An interpreter that discards what the program prints.
     pub fn new(m: &'m Module, limits: Limits) -> Interp<'m> {
+        Interp::with_output(m, limits, Box::new(std::io::sink()))
+    }
+
+    /// An interpreter whose program prints to `out`. The caller flushes `out`.
+    pub fn with_output(m: &'m Module, limits: Limits, out: Box<dyn Write + 'm>) -> Interp<'m> {
         Interp {
+            out,
             drops: Vec::new(),
             m,
             stack: Vec::new(),
@@ -365,6 +378,22 @@ impl<'m> Interp<'m> {
                 (o, x) => return Err(format!("invalid operand for {o:?}: {x:?}")),
             },
             InstKind::Cmp { op, a, b } => Val::Bool(cmp(*op, &self.get(*a), &self.get(*b))?),
+            InstKind::Print { a } => {
+                let v = self.get(*a);
+                let done = match &v {
+                    Val::Str(s) => writeln!(self.out, "{s}"),
+                    Val::Char(c) => writeln!(self.out, "{c}"),
+                    // Numbers and `bool` read as they do in a result.
+                    v => {
+                        let t = &self.m.funcs[self.stack.last().unwrap().f as usize].values
+                            [*a as usize];
+                        let text = show(self.m, t, v);
+                        writeln!(self.out, "{text}")
+                    }
+                };
+                done.map_err(|_| WRITE_FAILED.to_string())?;
+                return Ok(());
+            }
             InstKind::Conv { a, to } => conv(self.get(*a), to)?,
             InstKind::Cast { a, to } => cast(self.get(*a), to)?,
             InstKind::Borrow { slot, path, .. } => {

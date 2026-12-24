@@ -21,9 +21,12 @@ Module `m` with directory `D` loads `mod x` from `D/x.peg` or
 directory is the package root; `mod x { ... }` (inline) has directory `D/x`.
 A file is loaded at most once.
 
-A built-in package `core` (file `<core>`, `compiler/sema/prelude/core.peg`)
+Two packages are built in. `core` (file `<core>`, `compiler/sema/prelude/core.peg`)
 defines `Option<T>` and `Result<T, E>` and re-exports their variants. Its
-public names form the **prelude**.
+public names form the **prelude**. `std` (file `<std>`,
+`compiler/sema/prelude/std.peg`) is the standard library (§8); its names are
+reached by path or `use`. An item of the program named `core` or `std` takes
+priority.
 
 ## 2. Names, scopes and visibility
 
@@ -34,7 +37,7 @@ imported variants). One module may not define a name twice in one namespace
 
 `use` paths are package-absolute (grammar §9, open questions): the first
 segment names a top-level item of the current package, `self` (the current
-module) or `core`. Forms: `use a.b`, `use a.b as c`, `use a.{b, c}`,
+module), `core` or `std`. Forms: `use a.b`, `use a.b as c`, `use a.{b, c}`,
 `use a.*`; an enum may be the container (`use Shape.*`, `use Shape.Circle`).
 Imports are resolved to a fixed point, so their order does not matter.
 
@@ -345,3 +348,25 @@ U — valid syntax, not implemented yet
 | U013 | range values outside `for` | stdlib `Range` |
 | U014 | `for ... with` | parallel runtime |
 | U015 | iteration beyond ranges and arrays | stdlib `Iterator` |
+
+## 8. The standard library
+
+The package `std` holds one function so far.
+
+### 8.1 `std.io.print`
+
+`io.print(x)` writes `x` and a line break (one `\n` byte on every platform) to
+standard output. `x` is a `str`, an integer, an `f32` or `f64`, a `bool` or a
+`char`; anything else is T064. A `str` and a `char` are written as they are, in
+UTF-8, without quotes or escapes; numbers and `bool` as in a program's result
+(`1.0`, `1e300`, `NaN`, `true`).
+
+- Printing happens in evaluation order: arguments and operands from left to
+  right, and only on the path that is taken.
+- What was printed before a trap is written before the trap's message.
+- If standard output cannot be written to (a full device, a closed pipe), the
+  program traps with `cannot write to standard output`. The output may be
+  buffered, so this can happen at a later `print` or at the end.
+- The initializer of a constant must not print, directly or through a call
+  (L004, spec/pir.md): a constant is evaluated at every use.
+- `io.print` can be used as a function value: `let f: fn(i32) -> () = io.print`.

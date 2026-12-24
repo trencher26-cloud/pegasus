@@ -130,11 +130,14 @@ if(PEGASUS_BUILD_BACKEND)
     COMMAND ${PEGASUS_EXE} pirb ${CMAKE_SOURCE_DIR}/tests/native/len.peg ${CMAKE_BINARY_DIR}/len.pirb)
   add_test(NAME backend_abi_fixtures_conv
     COMMAND ${PEGASUS_EXE} pirb ${CMAKE_SOURCE_DIR}/tests/native/conversions.peg ${CMAKE_BINARY_DIR}/conv.pirb)
+  add_test(NAME backend_abi_fixtures_print
+    COMMAND ${PEGASUS_EXE} pirb ${CMAKE_SOURCE_DIR}/tests/native/print.peg ${CMAKE_BINARY_DIR}/print.pirb)
   add_test(NAME backend_abi
     COMMAND abi_test ${CMAKE_BINARY_DIR}/places.pirb ${CMAKE_BINARY_DIR}/compose.pirb
-      ${CMAKE_BINARY_DIR}/bool_eq.pirb ${CMAKE_BINARY_DIR}/len.pirb ${CMAKE_BINARY_DIR}/conv.pirb)
+      ${CMAKE_BINARY_DIR}/bool_eq.pirb ${CMAKE_BINARY_DIR}/len.pirb ${CMAKE_BINARY_DIR}/conv.pirb
+      ${CMAKE_BINARY_DIR}/print.pirb)
   set_tests_properties(backend_abi PROPERTIES
-    DEPENDS "backend_abi_fixtures;backend_abi_fixtures_unsupported;backend_abi_fixtures_bool_eq;backend_abi_fixtures_len;backend_abi_fixtures_conv")
+    DEPENDS "backend_abi_fixtures;backend_abi_fixtures_unsupported;backend_abi_fixtures_bool_eq;backend_abi_fixtures_len;backend_abi_fixtures_conv;backend_abi_fixtures_print")
   add_test(NAME runtime_div128 COMMAND div128_test)
   # The MLIR dialect and PIRB importer (spec/mlir.md): on by default when
   # PEGASUS_LLVM_ROOT is the pinned package, which provides MLIR.
@@ -166,22 +169,28 @@ if(PEGASUS_BUILD_BACKEND)
   set(PEGASUS_DIFF_MLIR)
   if(PEGASUS_BUILD_MLIR)
     set(PEGASUS_DIFF_MLIR --mlir $<TARGET_FILE:pegasus-mlir>)
+    set(PEGASUS_OUTPUT_MLIR $<TARGET_FILE:pegasus-mlir>)
   endif()
   # The differential test's outcome policy, against a fake toolchain.
   add_test(NAME native_diff_selftest
     COMMAND ${Python3_EXECUTABLE} tools/native_diff_selftest.py
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  # Standard output: a lot of it, before a trap, and when it cannot be written.
+  add_test(NAME native_output
+    COMMAND ${Python3_EXECUTABLE} tools/output_test.py ${PEGASUS_EXE}
+      $<TARGET_FILE:pegasus-native> $<TARGET_FILE:pegasus_rt> ${PEGASUS_CLANG} ${PEGASUS_OUTPUT_MLIR}
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   add_test(NAME native_differential
     COMMAND ${Python3_EXECUTABLE} tools/native_diff.py ${PEGASUS_EXE}
       $<TARGET_FILE:pegasus-native> $<TARGET_FILE:pegasus_rt> ${PEGASUS_DIFF_MLIR}
-      --clang ${PEGASUS_CLANG} --intops 300 --floats 150 --strs 100 --places 80 --div128 40 --depth 60 --calls 100 --conversions 80 --branches 100 --large 60 --random 60 --seed 11
+      --clang ${PEGASUS_CLANG} --intops 300 --floats 150 --strs 100 --places 80 --div128 40 --depth 60 --calls 100 --conversions 80 --prints 80 --branches 100 --large 60 --random 60 --seed 11
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   # The same with every aggregate kept in memory (spec/native.md §3): the
   # threshold changes speed, never meaning.
   add_test(NAME native_differential_in_memory
     COMMAND ${Python3_EXECUTABLE} tools/native_diff.py ${PEGASUS_EXE}
       $<TARGET_FILE:pegasus-native> $<TARGET_FILE:pegasus_rt> ${PEGASUS_DIFF_MLIR}
-      --clang ${PEGASUS_CLANG} --strs 15 --places 30 --calls 20 --conversions 10 --large 40 --random 15 --seed 12
+      --clang ${PEGASUS_CLANG} --strs 15 --places 30 --calls 20 --conversions 10 --prints 10 --large 40 --random 15 --seed 12
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   set_tests_properties(native_differential_in_memory PROPERTIES ENVIRONMENT "PEGASUS_LARGE_LEAVES=0")
 endif()

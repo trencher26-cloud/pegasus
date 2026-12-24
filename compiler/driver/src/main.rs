@@ -29,6 +29,7 @@
 
 use pegasus_pir::interp::{self, Interp, Limits};
 use pegasus_sema::source::FsLoader;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -198,7 +199,7 @@ fn main() -> ExitCode {
                 ids.sort();
                 let mut out = String::new();
                 for d in ids {
-                    if s.def(d).file != 0 {
+                    if !s.t.is_builtin_file(s.def(d).file) {
                         out.push_str(&format!(
                             "== {} {}\n{:#?}\n",
                             s.def(d).kind.describe(),
@@ -244,8 +245,20 @@ fn main() -> ExitCode {
                         Err(e) => Outcome::Ice(e),
                     };
                 }
-                let mut it = Interp::new(m, Limits::default());
-                Outcome::Run(match it.call(main, vec![]) {
+                // As the native runtime's: line by line to a terminal, in
+                // blocks to anything else.
+                let stdout = std::io::stdout();
+                let mut out: Box<dyn Write> = if stdout.is_terminal() {
+                    Box::new(stdout)
+                } else {
+                    Box::new(std::io::BufWriter::new(stdout))
+                };
+                let r = Interp::with_output(m, Limits::default(), Box::new(&mut out))
+                    .call(main, vec![]);
+                if out.flush().is_err() && r.is_ok() {
+                    return Outcome::Run(Err(format!("trap: {}", interp::WRITE_FAILED)));
+                }
+                Outcome::Run(match r {
                     Ok(v) => {
                         let rt = &m.funcs[main as usize].ret;
                         Ok(if *rt == pegasus_pir::ir::Type::unit() {
@@ -304,8 +317,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Outcome::Run(Ok(v)) => {
-            if !v.is_empty() {
-                println!("{v}");
+            if !v.is_empty() && writeln!(std::io::stdout(), "{v}").is_err() {
+                eprintln!("trap: {}", interp::WRITE_FAILED);
+                return ExitCode::from(101);
             }
             ExitCode::SUCCESS
         }

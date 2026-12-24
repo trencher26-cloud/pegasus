@@ -92,10 +92,16 @@ impl<'s, 'a> Cx<'s, 'a> {
             if !self.implements(&ty, tr, &args, 0) {
                 let t = self.s.ty_str(&ty);
                 let n = self.s.def(tr).name.clone();
+                // The bound of `io.print` is private to `std`.
+                let std_only = !self.s.def(tr).is_pub && self.s.def(tr).file == self.s.t.std_file;
                 self.err(
                     "T064",
                     span,
-                    format!("type `{t}` does not implement trait `{n}`"),
+                    if std_only {
+                        format!("`{t}` cannot be printed: `print` takes a `str`, a number, a `bool` or a `char`")
+                    } else {
+                        format!("type `{t}` does not implement trait `{n}`")
+                    },
                 );
             }
         }

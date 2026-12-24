@@ -828,6 +828,9 @@ public:
     decl("pg_rt_trap", voidTy(), {ptr()}, true);
     decl("pg_rt_trap_shift", voidTy(), {i(64), i(64), ptr(), i(32)}, true);
     decl("pg_rt_trap_index", voidTy(), {i(64), i(64), i(64)}, true);
+    decl("pg_rt_write_str", voidTy(), {ptr(), i(64)}, false);
+    decl("pg_rt_write_char", voidTy(), {i(32)}, false);
+    decl("pg_rt_end_line", voidTy(), {}, false);
     decl("pg_rt_print_int", voidTy(), {i(64), i(64), i(32)}, false);
     decl("pg_rt_print_str", voidTy(), {ptr()}, false);
     Type f64 = Float64Type::get(ctx_), f32 = Float32Type::get(ctx_);
@@ -1948,6 +1951,29 @@ struct UnreachableLowering : Pat<UnreachableOp> {
 
 void print(Lib &lib, OpBuilder &b, Location l, Value v, Type t);
 
+// `print`: a `str` or `char` as it is, anything else as in a result; then a
+// line break.
+struct PrintLowering : Pat<PrintOp> {
+  using Pat::Pat;
+  LogicalResult matchAndRewrite(PrintOp op, OpAdaptor a, ConversionPatternRewriter &rw) const override {
+    Location l = op.getLoc();
+    Value v = a.getOperand();
+    Type t = op.getOperand().getType();
+    if (isa<StrType>(t)) {
+      Value p = rw.create<LLVM::ExtractValueOp>(l, v, ArrayRef<int64_t>{0});
+      Value n = rw.create<LLVM::ExtractValueOp>(l, v, ArrayRef<int64_t>{1});
+      lib.call(rw, l, "pg_rt_write_str", {p, n});
+    } else if (isa<CharType>(t)) {
+      lib.call(rw, l, "pg_rt_write_char", {v});
+    } else {
+      print(lib, rw, l, v, t);
+    }
+    lib.call(rw, l, "pg_rt_end_line", {});
+    rw.eraseOp(op);
+    return success();
+  }
+};
+
 // pg.show.<sum>(v): `<fn name>` for a function value; for an enum, `Name` or `Name(field, ...)` for the value's variant.
 void showSum(Lib &lib, OpBuilder &b, Location l, Type t) {
   if (!lib.defineOnce(lib.showName(t))) return;
@@ -2208,7 +2234,7 @@ LowerResult lowerToLLVM(ModuleOp mod) {
   target.addLegalOp<ModuleOp>();
   target.addIllegalDialect<PgDialect, func::FuncDialect>();
   RewritePatternSet patterns(ctx);
-  patterns.add<FuncLowering, ConstLowering, BinLowering, UnLowering, CmpLowering, CastLowering, ConvLowering, SlotLowering,
+  patterns.add<FuncLowering, ConstLowering, BinLowering, UnLowering, CmpLowering, CastLowering, ConvLowering, PrintLowering, SlotLowering,
                LoadLowering, MoveLowering, StoreLowering, DropLowering, BorrowLowering, BorrowRefLowering,
                LoadRefLowering, StoreRefLowering, AggregateLowering<TupleOp>, AggregateLowering<StructOp>,
                AggregateLowering<ArrayOp>, VariantLowering, ClosureLowering, CallIndirectLowering, TagLowering, VariantFieldLowering, RepeatLowering, ExtractLowering, ExtractIndexLowering, CallLowering,

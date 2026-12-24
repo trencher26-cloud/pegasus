@@ -1,0 +1,17 @@
+// `std.io.print` takes the basic types; every way to name it works.
+use std.io
+use std.io.print
+use std.{io as inout_module}
+
+fn twice<T: Copy>(x: T, show: fn(T) -> ()) {
+    show(x)
+    show(x)
+}
+
+fn main() {
+    print("a")
+    io.print(1)
+    inout_module.print(true)
+    std.io.print('c')
+    twice(1.5, io.print)
+}

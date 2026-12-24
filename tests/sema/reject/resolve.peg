@@ -9,7 +9,7 @@ struct S {
 }
 
 use nowhere.thing // error: R002
-use std.io // error: R002
+use std.nothing // error: R002
 
 mod inner {
     fn secret() -> i32 = 1

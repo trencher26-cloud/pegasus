@@ -104,6 +104,9 @@ public:
     o << "declare void @pg_rt_trap(ptr) cold noreturn nounwind\n";
     o << "declare void @pg_rt_trap_shift(i64, i64, ptr, i32) cold noreturn nounwind\n";
     o << "declare void @pg_rt_trap_index(i64, i64, i64) cold noreturn nounwind\n";
+    o << "declare void @pg_rt_write_str(ptr, i64) nounwind\n";
+    o << "declare void @pg_rt_write_char(i32) nounwind\n";
+    o << "declare void @pg_rt_end_line()\n";
     o << "declare void @pg_rt_print_int(i64, i64, i32) nounwind\n";
     o << "declare void @pg_rt_print_str(ptr) nounwind\n";
     o << "declare void @pg_rt_print_float(double, i32) nounwind\n";
@@ -1216,6 +1219,24 @@ private:
     }
   }
 
+  void print_line(const Inst &i) {
+    const TypeP &t = vty(i.a);
+    std::string v = opnd(i.a);
+    if (t->kind == Type::Str) {
+      auto p = fresh(), n = fresh();
+      emit(p + " = extractvalue " + ty(t) + " " + v + ", 0");
+      emit(n + " = extractvalue " + ty(t) + " " + v + ", 1");
+      emit("call void @pg_rt_write_str(ptr " + p + ", i64 " + n + ")");
+    } else if (t->kind == Type::Char) {
+      emit("call void @pg_rt_write_char(i32 " + v + ")");
+    } else if (t->kind == Type::Int || t->kind == Type::Bool || t->kind == Type::Float) {
+      print(v, t);
+    } else {
+      inconsistent("`print` of this type");
+    }
+    emit("call void @pg_rt_end_line()");
+  }
+
   // A conversion between any two number types, defined for every value.
   void conv(const Inst &i) {
     const TypeP &from = vty(i.a), &to = i.to;
@@ -1340,7 +1361,7 @@ private:
 
   void inst(const Inst &i) {
     const Func &f = *x_->f;
-    bool produces = i.op != Op::Store && i.op != Op::StoreRef && i.op != Op::Drop && i.op != Op::Call;
+    bool produces = i.op != Op::Store && i.op != Op::StoreRef && i.op != Op::Drop && i.op != Op::Print && i.op != Op::Call;
     if (produces && !i.has_result) inconsistent("instruction without a result");
     auto rty = [&] { return vty(i.result); };
     switch (i.op) {
@@ -1352,6 +1373,7 @@ private:
     case Op::Cmp: cmp(i); return;
     case Op::Cast: cast(i); return;
     case Op::Conv: conv(i); return;
+    case Op::Print: print_line(i); return;
     case Op::Load: case Op::Move: {
       std::vector<Proj> path = i.path;
       if (i.op == Op::Move)

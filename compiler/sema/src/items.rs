@@ -135,6 +135,8 @@ pub struct Sema<'a> {
     pub bodies: HashMap<DefId, hir::Body>,
     pub option: DefId,
     pub result: DefId,
+    /// `std.io.print`, whose body the compiler supplies.
+    pub print: DefId,
 }
 
 impl<'a> Sema<'a> {
@@ -142,6 +144,8 @@ impl<'a> Sema<'a> {
         let find = |t: &DefTable, n: &str| t.mods[&t.core_root].types[n].def;
         let option = find(&t, "Option");
         let result = find(&t, "Result");
+        let io = t.mods[&t.std_root].types["io"].def;
+        let print = t.mods[&io].values["print"].def;
         Sema {
             t,
             diags,
@@ -159,6 +163,7 @@ impl<'a> Sema<'a> {
             bodies: HashMap::new(),
             option,
             result,
+            print,
         }
     }
 
@@ -499,11 +504,13 @@ impl<'a> Sema<'a> {
         let r = self.t.lookup(scope.module, first, true);
         let mut cur = match self.binding_or_report(r, first, file, span) {
             Some(b) => b.def,
-            None if first == "core" && path.len() > 1 => self.t.core_root,
+            None if path.len() > 1 && self.t.builtin_package(first).is_some() => {
+                self.t.builtin_package(first).unwrap()
+            }
             None if first == "self" && path.len() > 1 => scope.module,
             None => {
                 let hint = if first == "std" {
-                    ": the standard library does not exist yet"
+                    ": `std` is a package, not a type"
                 } else {
                     ""
                 };

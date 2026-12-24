@@ -1,0 +1,22 @@
+// `print` takes a `str`, a number, a `bool` or a `char`, nothing else yet.
+use std.io
+use std.nothing // error: R002
+
+struct P {
+    x: i32
+}
+impl io.Printable for P {} // error: R004
+
+fn show<T>(x: T) {
+    io.print(x) // error: T064
+}
+
+fn errors(p: P) {
+    io.print(p) // error: T064
+    io.print((1, 2)) // error: T064
+    io.print([1]) // error: T064
+    io.print(5u32.to_u8()) // error: T064
+    io.print("a", "b") // error: T058
+    let n: i32 = io.print(1) // error: T001
+    print("x") // error: R009
+}

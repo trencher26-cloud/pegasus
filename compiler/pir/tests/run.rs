@@ -1,6 +1,7 @@
 //! The execution corpus (tests/run): each file is a one-file package whose
 //! `main` must return the value in its `//@ result:` header (as rendered by
 //! `interp::show`) or trap with a message containing its `//@ trap:` text.
+//! Lines `//@ output: TEXT` after it give what the program prints, line by line.
 //! Every accept case of the semantic corpus must also lower to verifier-clean
 //! PIR and run without trapping.
 
@@ -14,11 +15,12 @@ fn root() -> PathBuf {
 
 /// Ok(rendered result) or Err(trap message); panics on compile errors.
 fn run(dir: &Path, file: &str) -> Result<String, String> {
-    run_traced(dir, file).0
+    let (r, _, _) = run_traced(dir, file);
+    r
 }
 
-/// Also returns the interpreter's drop trace.
-fn run_traced(dir: &Path, file: &str) -> (Result<String, String>, Vec<String>) {
+/// Also returns the interpreter's drop trace and what the program printed.
+fn run_traced(dir: &Path, file: &str) -> (Result<String, String>, Vec<String>, String) {
     let loader = FsLoader {
         root: dir.to_path_buf(),
     };
@@ -32,12 +34,15 @@ fn run_traced(dir: &Path, file: &str) -> (Result<String, String>, Vec<String>) {
         );
         assert!(c.errors.is_empty(), "{f2}: lowering errors: {:?}", c.errors);
         let main = c.main.expect("no main");
-        let mut it = Interp::new(&c.module, Limits::default());
+        let mut out = Vec::new();
+        let mut it = Interp::with_output(&c.module, Limits::default(), Box::new(&mut out));
         let r = match it.call(main, vec![]) {
             Ok(v) => Ok(show(&c.module, &c.module.funcs[main as usize].ret, &v)),
             Err(t) => Err(t.message),
         };
-        (r, it.drops)
+        let drops = std::mem::take(&mut it.drops);
+        drop(it);
+        (r, drops, String::from_utf8(out).expect("output is UTF-8"))
     });
     assert!(!a.has_errors(), "{file}: {}", a.render().join("\n"));
     r
@@ -72,7 +77,15 @@ fn check_dir(dir: &Path) -> usize {
         let name = f.file_name().unwrap().to_str().unwrap();
         let src = std::fs::read_to_string(f).unwrap();
         let header = src.lines().next().unwrap_or("");
-        let (got, drops) = run_traced(&dir, name);
+        let (got, drops, out) = run_traced(&dir, name);
+        let want: Vec<&str> = src
+            .lines()
+            .filter_map(|l| l.strip_prefix("//@ output:"))
+            .map(|l| l.strip_prefix(' ').unwrap_or(l))
+            .collect();
+        if out.split_terminator('\n').collect::<Vec<_>>() != want {
+            failures.push(format!("{name}: printed {out:?}, expected {want:?}"));
+        }
         if let Some(want) = src
             .lines()
             .nth(1)
@@ -134,4 +147,34 @@ fn element_reads_do_not_load_the_array() {
     let _ = std::fs::remove_dir_all(&dir);
     // `index %v[%i]` picks an element out of a loaded array.
     assert!(!text.contains("= index %"), "{text}");
+}
+
+/// A constant is evaluated at every use, so its initializer must not print,
+/// however far away the `print` is; one that only computes is fine.
+#[test]
+fn constants_do_not_print() {
+    let dir = std::env::temp_dir().join(format!("pegasus-consts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let errors = |body: &str, konst: &str| {
+        let src = format!(
+            "use std.io\nfn loud() -> i32 {{\n    {body}\n    3\n}}\nfn quiet() -> i32 = 4\n\
+             const N: i32 = {konst}\nfn main() -> i32 = N + loud()\n"
+        );
+        std::fs::write(dir.join("c.peg"), src).unwrap();
+        let loader = FsLoader { root: dir.clone() };
+        let (a, codes) = pegasus_sema::check_package_with(&loader, "c.peg", |s| {
+            let c = pegasus_pir::compile(s).expect("package has errors");
+            c.errors.iter().map(|e| e.code).collect::<Vec<_>>()
+        });
+        assert!(!a.has_errors(), "{}", a.render().join("\n"));
+        codes
+    };
+    assert_eq!(errors("io.print(1)", "loud()"), ["L004"]);
+    assert_eq!(errors("io.print(1)", "quiet() + loud()"), ["L004"]);
+    let by_value = "let f: fn(i32) -> () = io.print\n    f(1)";
+    assert_eq!(errors(by_value, "loud()"), ["L004"]);
+    let closure = "let f = (n: i32) => io.print(n)\n    f(1)";
+    assert_eq!(errors(closure, "loud()"), ["L004"]);
+    assert!(errors("io.print(1)", "quiet()").is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }
