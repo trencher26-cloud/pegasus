@@ -561,7 +561,9 @@ impl<'x, 'a> Pc<'x, 'a> {
                 }
                 self.expr(recv, false, st);
             }
-            ExprKind::Unary { expr, .. } | ExprKind::Cast(expr) => self.expr(expr, false, st),
+            ExprKind::Unary { expr, .. } | ExprKind::Cast(expr) | ExprKind::Convert(expr) => {
+                self.expr(expr, false, st)
+            }
             ExprKind::Binary { op, lhs, rhs } => {
                 self.expr(lhs, false, st);
                 if op == "&&" || op == "||" {
@@ -911,9 +913,10 @@ pub fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             visit(recv, f);
             visit(index, f);
         }
-        ExprKind::Unary { expr, .. } | ExprKind::Cast(expr) | ExprKind::Try { expr, .. } => {
-            visit(expr, f)
-        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Cast(expr)
+        | ExprKind::Convert(expr)
+        | ExprKind::Try { expr, .. } => visit(expr, f),
         ExprKind::Binary { lhs, rhs, .. } => {
             visit(lhs, f);
             visit(rhs, f);

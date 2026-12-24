@@ -33,7 +33,7 @@ native backend yet: …") — never translated approximately.
 | Supported | Not yet (refused) |
 |---|---|
 | all integer types (`isize`/`usize` are 64-bit), `f32`, `f64`, `bool`, `char`, `str`, tuples (unit included), structs, enums, arrays, function values `fn(A) -> R`, references `&T` / `&var T` | `f16`, `bf16` (the interpreter does not implement them either), closures that capture function values of their own type (below), raw pointers, regions |
-| constants, all binary and unary integer operations with trap / wrap / sat modes, `**`, shifts, comparisons (structural equality on tuples, structs, enums and arrays), `len` of a `str`, float arithmetic, comparisons and `**`, all lossless casts | `extern` calls |
+| constants, all binary and unary integer operations with trap / wrap / sat modes, `**`, shifts, comparisons (structural equality on tuples, structs, enums and arrays), `len` of a `str`, `conv` between number types, float arithmetic, comparisons and `**`, all lossless casts | `extern` calls |
 | slots, `load`/`store`/`move`/`drop` with field and (bounds-checked) index paths; `borrow`, reborrow, `load`/`store` through references | |
 | aggregates, `repeat`, `extract`, `extract_index`; `variant`, `tag`, `variant_field`; `closure`, `call_indirect`; direct calls; `br`, `cond_br`, `switch`, `ret`, `trap`, `unreachable` | |
 
@@ -119,7 +119,8 @@ The native code reproduces the reference interpreter (spec/pir.md §5):
 ## 4. Runtime (`backend/runtime/pegasus_rt.c`)
 
 `pg_rt_trap`, `pg_rt_trap_shift`, `pg_rt_trap_index` (messages with
-run-time values), `pg_rt_print_int` (128-bit decimal), `pg_rt_udivmod128`, `pg_rt_print_str`,
+run-time values), `pg_rt_print_int` (128-bit decimal), `pg_rt_udivmod128`, `pg_rt_int128_to_float` and
+`pg_rt_float_to_int128` (128-bit integers and floats: the Windows link has no compiler-rt), `pg_rt_print_str`,
 `pg_rt_print_float` (the shortest decimal that reads back, as Rust's `{:?}`;
 it rounds the exact expansion itself, because C libraries round ties
 differently), `pg_rt_print_char` and `pg_rt_print_text` (escapes from a table generated from Rust's,

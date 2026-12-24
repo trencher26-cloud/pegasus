@@ -100,25 +100,34 @@ fn header_layout() {
 
 #[test]
 fn a_tag_needs_the_minor_version_that_added_it() {
-    // Unary `len` came with PIRB 1.1: a file that says 1.0 cannot use it, and
-    // a 1.0 file without it is still read.
+    // Unary `len` came with PIRB 1.1 and `conv` with 1.2: a file that states an
+    // older version cannot use them, and is still read if it does not.
     let len = InstKind::Un {
         op: UnOp::Len,
         a: 0,
     };
-    for (op, old_ok) in [(None, true), (Some(len), false)] {
-        let mut insts = vec![Inst {
-            result: Some(0),
-            kind: InstKind::Const(Const::Str("abc".into())),
-        }];
-        let mut values = vec![Type::Str];
-        if let Some(kind) = op {
-            insts.push(Inst {
-                result: Some(1),
+    let conv = InstKind::Conv {
+        a: 1,
+        to: Type::Int(IntTy::U8),
+    };
+    let size = Type::Int(IntTy::Usize);
+    for (kind, ty, since) in [
+        (InstKind::Tuple(vec![]), Type::unit(), 0),
+        (len, size.clone(), 1),
+        (conv, Type::Int(IntTy::U8), 2),
+    ] {
+        let konst = |r, c| Inst {
+            result: Some(r),
+            kind: InstKind::Const(c),
+        };
+        let insts = vec![
+            konst(0, Const::Str("abc".into())),
+            konst(1, Const::Int(300, IntTy::Usize)),
+            Inst {
+                result: Some(2),
                 kind,
-            });
-            values.push(Type::Int(IntTy::Usize));
-        }
+            },
+        ];
         let m = Module {
             structs: vec![],
             enums: vec![],
@@ -126,25 +135,29 @@ fn a_tag_needs_the_minor_version_that_added_it() {
                 name: "main".into(),
                 kind: FuncKind::Defined,
                 params: vec![],
-                ret: values.last().unwrap().clone(),
+                ret: ty.clone(),
                 slots: vec![],
                 slot_names: vec![],
                 blocks: vec![Block {
                     params: vec![],
-                    term: Term::Ret(insts.len() as ValueId - 1),
+                    term: Term::Ret(2),
                     insts,
                 }],
-                values,
+                values: vec![Type::Str, size.clone(), ty],
             }],
         };
         let new = encode(&m, Some(0)).unwrap();
-        assert_eq!(decode(&new).unwrap().module, m);
-        let mut old = new.clone();
-        old[6] = 0;
-        reseal(&mut old);
-        match decode(&old) {
-            Ok(d) => assert!(old_ok && d.minor == 0 && d.module == m),
-            Err(e) => assert!(!old_ok && e.contains("unary operator"), "{e}"),
+        for minor in 0..=VERSION_MINOR {
+            let mut b = new.clone();
+            b[6] = minor as u8;
+            reseal(&mut b);
+            match decode(&b) {
+                Ok(d) => assert!(minor >= since && d.minor == minor && d.module == m),
+                Err(e) => assert!(
+                    minor < since && (e.contains("unary operator") || e.contains("tag 25")),
+                    "{e}"
+                ),
+            }
         }
     }
 }

@@ -1,0 +1,12 @@
+// Checked conversions exist on numbers only, give an Option and take nothing.
+fn errors(x: u32) {
+    let a: u8 = x.to_u8() // error: T001
+    let b = x.to_u8(1) // error: T058
+    let c = x.to_u8<i32>() // error: T011
+    let d = true.to_u8() // error: T051
+    let e = 'a'.to_u32() // error: T051
+    let f = x.to_f16() // error: T051
+    let g = x.to_bool() // error: T051
+    let h = x.to_u8 // error: T041
+    let i = x as u8 // error: T090
+}

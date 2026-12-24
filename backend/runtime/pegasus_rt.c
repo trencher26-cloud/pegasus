@@ -279,6 +279,68 @@ void pg_rt_udivmod128(uint64_t nl, uint64_t nh, uint64_t dl, uint64_t dh, uint64
   udivmod128(nl, nh, dl, dh, out, div_128by64);
 }
 
+/* 128-bit integers and floats. compiler-rt has these conversions, but the
+ * Windows link does not (like the 128-bit division above). */
+
+static double pow2(int e) { /* 2^e, normal range only */
+  uint64_t b = (uint64_t)(1023 + e) << 52;
+  double d;
+  memcpy(&d, &b, sizeof d);
+  return d;
+}
+
+/* The float with `digits` significant bits (24 or 53) nearest to the integer,
+ * ties to even. A double holds both kinds exactly, 2^128 included. */
+double pg_rt_int128_to_float(uint64_t lo, uint64_t hi, int32_t is_signed, int32_t digits) {
+  int neg = is_signed && hi >> 63;
+  if (neg) {
+    lo = ~lo + 1;
+    hi = ~hi + (lo == 0);
+  }
+  int top = hi ? 127 - (int)leading_zeros(hi) : lo ? 63 - (int)leading_zeros(lo) : -1;
+  int s = top + 1 - digits; /* bits that do not fit */
+  double d;
+  if (s <= 0) {
+    d = (double)lo; /* below 2^53 */
+  } else {
+    uint64_t m = s >= 64 ? hi >> (s - 64) : lo >> s | hi << 1 << (63 - s);
+    uint64_t below = s > 64 ? hi & (((uint64_t)1 << (s - 64)) - 1) : 0; /* dropped bits, high part */
+    uint64_t rest = s >= 64 ? lo : lo & (((uint64_t)1 << s) - 1);
+    uint64_t hh = s > 64 ? (uint64_t)1 << (s - 65) : 0, hl = s > 64 ? 0 : (uint64_t)1 << (s - 1); /* one half */
+    int more = below > hh || (below == hh && rest > hl), half = below == hh && rest == hl;
+    m += more || (half && (m & 1));
+    d = (double)m * pow2(s);
+  }
+  return neg ? -d : d;
+}
+
+/* The integer part of x, clamped to the range of the target; NaN gives 0. */
+void pg_rt_float_to_int128(double x, int32_t is_signed, uint64_t *out) {
+  uint64_t b, lo = 0, hi = 0;
+  memcpy(&b, &x, sizeof b);
+  int neg = (int)(b >> 63), e = (int)(b >> 52 & 0x7ff) - 1023;
+  uint64_t m = (b & (((uint64_t)1 << 52) - 1)) | (uint64_t)1 << 52;
+  if (x != x || e < 0 || (neg && !is_signed)) {
+    /* 0 */
+  } else if (e >= (is_signed ? 127 : 128)) {
+    hi = is_signed ? (neg ? (uint64_t)1 << 63 : ~(uint64_t)0 >> 1) : ~(uint64_t)0;
+    lo = neg ? 0 : ~(uint64_t)0;
+    neg = 0;
+  } else if (e <= 52) {
+    lo = m >> (52 - e);
+  } else {
+    int s = e - 52; /* 1 .. 75 */
+    lo = s >= 64 ? 0 : m << s;
+    hi = s >= 64 ? m << (s - 64) : m >> (64 - s);
+  }
+  if (neg) {
+    lo = ~lo + 1;
+    hi = ~hi + (lo == 0);
+  }
+  out[0] = lo;
+  out[1] = hi;
+}
+
 /* `x ** y` on floats: the C library's pow, which the interpreter calls too.
  * A runtime function, so that LLVM cannot fold or rewrite the call into
  * something that rounds differently. */

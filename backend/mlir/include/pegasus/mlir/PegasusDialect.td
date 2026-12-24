@@ -131,6 +131,12 @@ def Pg_CastOp : Pg_Op<"cast"> {
   let arguments = (ins AnyType:$operand);
   let results = (outs AnyType:$result);
 }
+def Pg_ConvOp : Pg_Op<"conv"> {
+  let summary = "conversion between any two number types: integers wrap, floats clamp or round";
+  let arguments = (ins AnyType:$operand);
+  let results = (outs AnyType:$result);
+  let hasVerifier = 1;
+}
 def Pg_SlotOp : Pg_Op<"slot"> {
   let summary = "a function-local storage slot (entry block, in slot order)";
   let arguments = (ins OptionalAttr<StrAttr>:$name);

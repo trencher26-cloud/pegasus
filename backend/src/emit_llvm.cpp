@@ -1216,6 +1216,59 @@ private:
     }
   }
 
+  // A conversion between any two number types, defined for every value.
+  void conv(const Inst &i) {
+    const TypeP &from = vty(i.a), &to = i.to;
+    std::string r = opnd(i.result), a = opnd(i.a), F = ty(from), T = ty(to);
+    auto number = [](const TypeP &t) {
+      return t->kind == Type::Int || (t->kind == Type::Float && (t->fty == FloatTy::F32 || t->fty == FloatTy::F64));
+    };
+    if (!number(from) || !number(to)) inconsistent("`conv` of something that is not a number");
+    if (from->kind == Type::Int && to->kind == Type::Int) return cast(i);
+    if (from->kind == Type::Float && to->kind == Type::Float) {
+      emit(r + (F == T ? " = bitcast " : to->fty == FloatTy::F32 ? " = fptrunc " : " = fpext ") + F + " " + a + " to " + T);
+      return;
+    }
+    if (from->kind == Type::Int) {
+      bool sg = is_signed(from->ity);
+      if (bits(from->ity) < 128) {
+        emit(r + " = " + (sg ? "sitofp " : "uitofp ") + F + " " + a + " to " + T);
+        return;
+      }
+      decls_.insert("declare double @pg_rt_int128_to_float(i64, i64, i32, i32) nounwind");
+      std::string lo = fresh(), hs = fresh(), hi = fresh(), d = to->fty == FloatTy::F64 ? r : fresh();
+      emit(lo + " = trunc i128 " + a + " to i64");
+      emit(hs + " = lshr i128 " + a + ", 64");
+      emit(hi + " = trunc i128 " + hs + " to i64");
+      emit(d + " = call double @pg_rt_int128_to_float(i64 " + lo + ", i64 " + hi + ", i32 " + (sg ? "1" : "0") + ", i32 " +
+           (to->fty == FloatTy::F64 ? "53" : "24") + ")");
+      if (d != r) emit(r + " = fptrunc double " + d + " to float");  // exact, or infinity from 2^128
+      return;
+    }
+    bool sg = is_signed(to->ity);
+    if (bits(to->ity) < 128) {
+      std::string f = std::string("@llvm.fpto") + (sg ? "si" : "ui") + ".sat." + T + (from->fty == FloatTy::F32 ? ".f32" : ".f64");
+      decls_.insert("declare " + T + " " + f + "(" + F + ")");
+      emit(r + " = call " + T + " " + f + "(" + F + " " + a + ")");
+      return;
+    }
+    std::string nm = "@pg.float_to_int128";
+    if (helper_names_.insert(nm).second) {
+      decls_.insert("declare void @pg_rt_float_to_int128(double, i32, ptr nocapture) nounwind");
+      helpers_ += "define internal i128 " + nm + "(double %x, i32 %signed) {\n"
+                  "  %out = alloca i128\n"
+                  "  call void @pg_rt_float_to_int128(double %x, i32 %signed, ptr %out)\n"
+                  "  %r = load i128, ptr %out\n"
+                  "  ret i128 %r\n}\n\n";
+    }
+    if (from->fty == FloatTy::F32) {
+      std::string w = fresh();
+      emit(w + " = fpext float " + a + " to double");
+      a = w;
+    }
+    emit(r + " = call i128 " + nm + "(double " + a + ", i32 " + (sg ? "1" : "0") + ")");
+  }
+
   void cast(const Inst &i) {
     const TypeP &from = vty(i.a);
     const TypeP &to = i.to;
@@ -1298,6 +1351,7 @@ private:
     case Op::Un: un(i); return;
     case Op::Cmp: cmp(i); return;
     case Op::Cast: cast(i); return;
+    case Op::Conv: conv(i); return;
     case Op::Load: case Op::Move: {
       std::vector<Proj> path = i.path;
       if (i.op == Op::Move)

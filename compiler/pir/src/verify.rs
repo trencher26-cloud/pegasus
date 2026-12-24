@@ -301,7 +301,9 @@ fn uses(k: &InstKind) -> Vec<ValueId> {
     match k {
         InstKind::Const(_) | InstKind::Move { .. } | InstKind::Drop { .. } => vec![],
         InstKind::Bin { a, b, .. } | InstKind::Cmp { a, b, .. } => vec![*a, *b],
-        InstKind::Un { a, .. } | InstKind::Cast { a, .. } => vec![*a],
+        InstKind::Un { a, .. } | InstKind::Cast { a, .. } | InstKind::Conv { a, .. } => {
+            vec![*a]
+        }
         InstKind::Load { path, .. } => path
             .iter()
             .filter_map(|p| {
@@ -410,6 +412,18 @@ fn inst_type(m: &Module, f: &Func, k: &InstKind) -> Result<Option<Type>, String>
                 return Err(format!("{op:?} is not defined on this operand type"));
             }
             Type::Bool
+        }
+        InstKind::Conv { a, to } => {
+            let number = |t: &Type| {
+                matches!(
+                    t,
+                    Type::Int(_) | Type::Float(FloatTy::F32) | Type::Float(FloatTy::F64)
+                )
+            };
+            if !number(&ty(*a)?) || !number(to) {
+                return Err("conv is defined on integers, `f32` and `f64`".into());
+            }
+            to.clone()
         }
         InstKind::Cast { a, to } => {
             let from = ty(*a)?;

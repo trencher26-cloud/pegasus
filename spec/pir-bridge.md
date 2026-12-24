@@ -1,6 +1,7 @@
-# The PIR bridge: PIRB 1.1 and the backend C ABI 1.0
+# The PIR bridge: PIRB 1.2 and the backend C ABI 1.0
 
-Status: 1.0 **frozen** at checkpoint PIR0.4; 1.1 (PIR0.7a) adds unary `len`. Implemented by
+Status: 1.0 **frozen** at checkpoint PIR0.4; 1.1 (PIR0.7a) adds unary
+`len`, 1.2 (PIR0.7b) `conv`. Implemented by
 `compiler/pir/src/bridge.rs` (writer and reference reader) and
 `backend/src/pirb.cpp` (C++ reader); the C ABI is
 `backend/include/pegasus/backend.h`.
@@ -39,7 +40,7 @@ block   := params:vec<id> insts:vec<inst> term
 inst    := has_result:u8 [result:id] tag:u8 operands
 ```
 
-- `major` = 1, `minor` = 1. A reader rejects a different major version and
+- `major` = 1, `minor` = 2. A reader rejects a different major version and
   a higher minor version (a minor version may only add tags). It
   reads lower minor versions, and refuses a tag that is newer than the version
   the file states.
@@ -103,6 +104,7 @@ in its type's width).
 | 22 | `borrow` through a reference | ref path mut:u8 |
 | 23 | `load` through a reference | ref path |
 | 24 | `store` through a reference | ref path v |
+| 25 | `conv` (since 1.2) | a type |
 
 `path := vec<projection>`. Operand meanings are those of spec/pir.md §2.
 

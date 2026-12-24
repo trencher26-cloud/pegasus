@@ -520,9 +520,10 @@ fn walk_expr(ex: &mut Ex, file: FileId, e: &Expr) {
             walk_expr(ex, file, recv);
             walk_expr(ex, file, index);
         }
-        ExprKind::Unary { expr, .. } | ExprKind::Cast(expr) | ExprKind::Try { expr, .. } => {
-            walk_expr(ex, file, expr)
-        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Cast(expr)
+        | ExprKind::Convert(expr)
+        | ExprKind::Try { expr, .. } => walk_expr(ex, file, expr),
         ExprKind::Binary { lhs, rhs, .. } => {
             walk_expr(ex, file, lhs);
             walk_expr(ex, file, rhs);

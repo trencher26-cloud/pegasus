@@ -10,7 +10,7 @@ use pegasus_sema::infer::{InferTable, VarKind};
 use pegasus_sema::items::{AdtKind, Sema, VariantShape};
 use pegasus_sema::lit::Lit;
 use pegasus_sema::source::FileId;
-use pegasus_sema::ty::{ConstVal, IntTy, Ty};
+use pegasus_sema::ty::{ConstVal, FloatTy, IntTy, Ty};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
@@ -1045,7 +1045,7 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
     fn pure(e: &hir::Expr) -> bool {
         match &e.kind {
             HE::Lit(_) | HE::Local(_) | HE::Const(_) => true,
-            HE::Unary { expr, .. } | HE::Cast(expr) => Self::pure(expr),
+            HE::Unary { expr, .. } | HE::Cast(expr) | HE::Convert(expr) => Self::pure(expr),
             HE::Binary { lhs, rhs, .. } => Self::pure(lhs) && Self::pure(rhs),
             HE::Field { recv, .. } | HE::TupleField { recv, .. } | HE::Len(recv) => {
                 Self::pure(recv)
@@ -1485,6 +1485,156 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
         }
     }
 
+    /// A checked conversion of `a` to the payload type of `opt`, an
+    /// `Option`: `Some` of the converted value if it is in range, or `None`.
+    fn convert(&mut self, a: ValueId, opt: Type) -> ValueId {
+        let Type::Enum(id) = opt else {
+            unreachable!("sema gives a conversion an Option type")
+        };
+        let option = self.l.s.option;
+        let some = self.l.named_variant(option, "Some");
+        let none = self.l.named_variant(option, "None");
+        let to = self.l.m.enums[id as usize].variants[some as usize].1[0].clone();
+        let from = self.values[a as usize].clone();
+        let ok = self.in_range(a, &from, &to);
+        let wrap = |s: &mut Self| {
+            let v = if from == to {
+                a
+            } else if crate::verify::lossless(&from, &to) {
+                s.val(InstKind::Cast { a, to: to.clone() }, to.clone())
+            } else {
+                s.val(InstKind::Conv { a, to: to.clone() }, to.clone())
+            };
+            let fields = vec![v];
+            let variant = some;
+            s.val(
+                InstKind::Variant {
+                    id,
+                    variant,
+                    fields,
+                },
+                opt.clone(),
+            )
+        };
+        let Some(ok) = ok else {
+            return wrap(self);
+        };
+        let (yes, _) = self.new_block(&[]);
+        let (no, _) = self.new_block(&[]);
+        let (join, r) = self.new_block(std::slice::from_ref(&opt));
+        self.term(Term::CondBr {
+            c: ok,
+            t: (yes, vec![]),
+            f: (no, vec![]),
+        });
+        self.switch_to(yes);
+        let v = wrap(self);
+        self.term(Term::Br(join, vec![v]));
+        self.switch_to(no);
+        let v = self.val(
+            InstKind::Variant {
+                id,
+                variant: none,
+                fields: vec![],
+            },
+            opt.clone(),
+        );
+        self.term(Term::Br(join, vec![v]));
+        self.switch_to(join);
+        r[0]
+    }
+
+    /// Does `a` fit the number type `to`? None if every value of its type
+    /// does. A float fits an integer type if its integer part does, and a
+    /// number fits a float type if rounding to nearest gives a finite value
+    /// (or it is infinite or NaN already).
+    fn in_range(&mut self, a: ValueId, from: &Type, to: &Type) -> Option<ValueId> {
+        use CmpOp::*;
+        // Conditions that all have to hold.
+        let mut all: Vec<(CmpOp, Const)> = vec![];
+        match (from, to) {
+            (Type::Int(f), Type::Int(t)) => {
+                let mask = u128::MAX >> (128 - f.bits());
+                if f.min() < t.min() {
+                    all.push((Ge, Const::Int(t.min() as u128 & mask, *f)));
+                }
+                if f.max() > t.max() {
+                    all.push((Le, Const::Int(t.max(), *f)));
+                }
+            }
+            (Type::Float(f), Type::Int(t)) => {
+                let two = |n: u32| 2f64.powi(n as i32);
+                let digits = if *f == FloatTy::F32 { 24 } else { 53 };
+                let value_bits = t.bits() - t.signed() as u32;
+                if !t.signed() {
+                    all.push((Gt, Const::Float(-1.0, *f)));
+                } else if value_bits < digits {
+                    all.push((Gt, Const::Float(-two(value_bits) - 1.0, *f)));
+                } else {
+                    // -2^n - 1 is not a float: the next one below -2^n is
+                    // already out of range.
+                    all.push((Ge, Const::Float(-two(value_bits), *f)));
+                }
+                // 2^128 is no finite f32: there every finite value fits.
+                let hi = if *f == FloatTy::F32 && value_bits == 128 {
+                    f64::INFINITY
+                } else {
+                    two(value_bits)
+                };
+                all.push((Lt, Const::Float(hi, *f)));
+            }
+            // From this value on, rounding goes to 2^128.
+            (Type::Int(IntTy::U128), Type::Float(FloatTy::F32)) => {
+                all.push((Lt, Const::Int(u128::MAX - (1 << 103) + 1, IntTy::U128)));
+            }
+            (Type::Float(FloatTy::F64), Type::Float(FloatTy::F32)) => {
+                let lim = 2f64.powi(128) - 2f64.powi(103);
+                let bad = [(Ge, lim, Lt, f64::INFINITY), (Le, -lim, Gt, -f64::INFINITY)].map(
+                    |(o1, x, o2, y)| {
+                        let p = self.compare(o1, a, Const::Float(x, FloatTy::F64));
+                        let q = self.compare(o2, a, Const::Float(y, FloatTy::F64));
+                        self.both(BinOp::And, p, q)
+                    },
+                );
+                let bad = self.both(BinOp::Or, bad[0], bad[1]);
+                return Some(self.val(
+                    InstKind::Un {
+                        op: UnOp::Not,
+                        a: bad,
+                    },
+                    Type::Bool,
+                ));
+            }
+            _ => {}
+        }
+        let mut ok = None;
+        for (op, c) in all {
+            let x = self.compare(op, a, c);
+            ok = Some(match ok {
+                Some(o) => self.both(BinOp::And, o, x),
+                None => x,
+            });
+        }
+        ok
+    }
+
+    fn compare(&mut self, op: CmpOp, a: ValueId, c: Const) -> ValueId {
+        let b = self.konst(c);
+        self.val(InstKind::Cmp { op, a, b }, Type::Bool)
+    }
+
+    fn both(&mut self, op: BinOp, a: ValueId, b: ValueId) -> ValueId {
+        self.val(
+            InstKind::Bin {
+                op,
+                ov: Ov::Trap,
+                a,
+                b,
+            },
+            Type::Bool,
+        )
+    }
+
     // ------------------------------------------------------------ expressions
 
     /// Lower an expression; None if control does not continue past it.
@@ -1711,6 +1861,10 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
                     Some(c) => self.val(InstKind::Cmp { op: c, a, b }, Type::Bool),
                     None => self.binop(op, a, b, ty),
                 })
+            }
+            HE::Convert(inner) => {
+                let a = self.expr(inner)?;
+                Some(self.convert(a, ty))
             }
             HE::Cast(inner) => {
                 let a = self.expr(inner)?;

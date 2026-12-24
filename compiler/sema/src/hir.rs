@@ -96,6 +96,9 @@ pub enum ExprKind {
         rhs: Box<Expr>,
     },
     Cast(Box<Expr>),
+    /// `x.to_T()`: a checked conversion between numbers; the type is
+    /// `Option<T>` (spec/semantics.md §4.8).
+    Convert(Box<Expr>),
     Tuple(Vec<Expr>),
     Array(Vec<Expr>),
     Repeat {

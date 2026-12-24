@@ -85,7 +85,7 @@ struct W {
     case Op::Bin: byte(static_cast<unsigned>(i.bop)); byte(static_cast<unsigned>(i.ov)); u(i.a); u(i.b); break;
     case Op::Un: byte(static_cast<unsigned>(i.uop)); u(i.a); break;
     case Op::Cmp: byte(static_cast<unsigned>(i.cop)); u(i.a); u(i.b); break;
-    case Op::Cast: u(i.a); ty(i.to); break;
+    case Op::Cast: case Op::Conv: u(i.a); ty(i.to); break;
     case Op::Load: u(i.a); path(i.path); break;
     case Op::Store: u(i.a); path(i.path); u(i.b); break;
     case Op::Tuple: case Op::Array: ids(i.args); break;
@@ -139,14 +139,16 @@ bool encodeUnverified(const Module &m, std::vector<std::uint8_t> &out, std::stri
             std::to_string(kPirbMajor) + "." + std::to_string(kPirbMinor) + ")";
     return false;
   }
-  if (m.minor < 1)
-    for (auto &f : m.funcs)
-      for (auto &b : f.blocks)
-        for (auto &i : b.insts)
-          if (i.op == Op::Un && i.uop == UnOp::Len) {
-            error = "unary `len` needs PIRB 1.1, the module says 1.0";
-            return false;
-          }
+  for (auto &f : m.funcs)
+    for (auto &b : f.blocks)
+      for (auto &i : b.insts) {
+        int needs = i.op == Op::Conv ? 2 : i.op == Op::Un && i.uop == UnOp::Len ? 1 : 0;
+        if (m.minor < needs) {
+          error = std::string(needs == 2 ? "`conv`" : "unary `len`") + " needs PIRB 1." + std::to_string(needs) +
+                  ", the module says 1." + std::to_string(m.minor);
+          return false;
+        }
+      }
   W w;
   for (char c : std::string("PIRB")) w.byte(static_cast<unsigned char>(c));
   w.byte(kPirbMajor & 0xff); w.byte(kPirbMajor >> 8);

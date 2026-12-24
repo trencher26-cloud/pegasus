@@ -83,7 +83,7 @@ branches to it, and export drops it.
 
 Export runs the MLIR verifier first and checks every module attribute it
 reads; malformed metadata is an error, never repaired. It writes the
-version the module names, up to PIRB 1.1: a higher `pg.pirb_minor` is refused, as is any integer kind
+version the module names, up to PIRB 1.2: a higher `pg.pirb_minor` is refused, as is any integer kind
 outside 0–11 or float kind outside 0–3 (the type verifiers refuse those
 too, and the kind accessors are safe on any value).
 

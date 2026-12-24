@@ -59,7 +59,7 @@ struct Proj {
 
 // The format version written, and the highest minor version read.
 constexpr int kPirbMajor = 1;
-constexpr int kPirbMinor = 1;
+constexpr int kPirbMinor = 2;
 
 enum class BinOp : std::uint8_t { Add, Sub, Mul, Div, Rem, Pow, Shl, Shr, And, Or, Xor };
 enum class Ov : std::uint8_t { Trap, Wrap, Sat };
@@ -81,7 +81,8 @@ struct Const {
 enum class Op : std::uint8_t {
   Const, Bin, Un, Cmp, Cast, Load, Store, Tuple, Struct, Variant, Array, Repeat, Extract,
   ExtractIndex, Tag, VariantField, Call, CallIndirect, Closure, Move, Drop, Borrow, BorrowRef,
-  LoadRef, StoreRef
+  LoadRef, StoreRef,
+  Conv  // PIRB 1.2
 };
 
 struct Inst {
@@ -93,14 +94,14 @@ struct Inst {
   Ov ov{};                 // Bin
   UnOp uop{};              // Un
   CmpOp cop{};             // Cmp
-  u32 a = 0, b = 0;        // operands: Bin/Cmp (a, b); Un/Cast/Extract*/Tag/Repeat (a = v)
+  u32 a = 0, b = 0;        // operands: Bin/Cmp (a, b); Un/Cast/Conv/Extract*/Tag/Repeat (a = v)
                            // ExtractIndex (a = v, b = i); Call/Closure (a = func);
                            // CallIndirect (a = callee); Load/Store/Move/Drop/Borrow (a = slot);
                            // BorrowRef/LoadRef/StoreRef (a = ref); Store/StoreRef (b = value)
                            // Struct/Variant (a = id; b = variant); VariantField (b = variant)
   u32 idx = 0;             // Extract / VariantField field index
   u64 n = 0;               // Repeat count
-  TypeP to;                // Cast target
+  TypeP to;                // Cast, Conv target
   std::vector<u32> args;   // aggregates, call arguments, captures, move path
   std::vector<Proj> path;  // place projections
   bool mut_ = false;       // Borrow / BorrowRef

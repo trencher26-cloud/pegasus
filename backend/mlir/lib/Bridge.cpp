@@ -271,6 +271,7 @@ private:
     case Op::Un: op = b_.create<UnOp>(loc, rt, val(i.a), kUn[static_cast<int>(i.uop)]); break;
     case Op::Cmp: op = b_.create<CmpOp>(loc, rt, val(i.a), val(i.b), kCmp[static_cast<int>(i.cop)]); break;
     case Op::Cast: op = b_.create<CastOp>(loc, rt, val(i.a)); break;
+    case Op::Conv: op = b_.create<ConvOp>(loc, rt, val(i.a)); break;
     case Op::Load: {
       auto [p, idx] = path(i.path);
       op = b_.create<LoadOp>(loc, rt, slot(i.a), idx, p);
@@ -710,6 +711,10 @@ private:
       i.cop = static_cast<pir::CmpOp>(index(kCmp, o.getPred()));
       i.a = vid(o.getLhs());
       i.b = vid(o.getRhs());
+    } else if (auto o = dyn_cast<ConvOp>(op)) {
+      i.op = Op::Conv;
+      i.a = vid(o.getOperand());
+      i.to = type(o.getType());
     } else if (auto o = dyn_cast<CastOp>(op)) {
       i.op = Op::Cast;
       i.a = vid(o.getOperand());

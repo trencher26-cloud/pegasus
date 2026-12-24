@@ -145,7 +145,7 @@ int main() {
     }
     pir::Module future = m;
     future.minor = pir::kPirbMinor + 1;
-    CHECK(!pir::encodeUnverified(future, b, e) && e.find("minor version 2 is not supported") != std::string::npos,
+    CHECK(!pir::encodeUnverified(future, b, e) && e.find("minor version 3 is not supported") != std::string::npos,
           "the writer refuses a minor version it does not write");
     pir::Module old = m;
     old.minor = 0;
@@ -155,8 +155,13 @@ int main() {
     len.uop = pir::UnOp::Len;
     old.funcs[0].blocks[0].insts.push_back(len);
     CHECK(!pir::encodeUnverified(old, b, e) && e.find("needs PIRB 1.1") != std::string::npos, "and cannot use len");
+    old.minor = 1;
+    CHECK(pir::encodeUnverified(old, b, e), "a 1.1 module can");
+    old.funcs[0].blocks[0].insts.back().op = pir::Op::Conv;
+    old.funcs[0].blocks[0].insts.back().to = intTy(pir::IntTy::U32);
+    CHECK(!pir::encodeUnverified(old, b, e) && e.find("needs PIRB 1.2") != std::string::npos, "but not conv");
     CHECK(pir::encodeUnverified(m, b, e) && b.size() > 9 && b[8] == 0, "an unverified module encodes with flags 0");
-    CHECK(b[4] == pir::kPirbMajor && b[5] == 0 && b[6] == pir::kPirbMinor && b[7] == 0, "header is 1.1");
+    CHECK(b[4] == pir::kPirbMajor && b[5] == 0 && b[6] == pir::kPirbMinor && b[7] == 0, "header is 1.2");
     bool refused = false;
     try {
       pir::decode(b.data(), b.size());
@@ -247,8 +252,8 @@ int main() {
     t.replace(t.find("pg.pirb_minor = 0 : i64"), 23, "pg.pirb_minor = 70000 : i64");
     expectExport(t, "is not a supported PIRB minor version", "pg.pirb_minor beyond 16 bits");
     t = variant({});
-    t.replace(t.find("pg.pirb_minor = 0 : i64"), 23, "pg.pirb_minor = 2 : i64");
-    expectExport(t, "pg.pirb_minor 2 is not a supported PIRB minor version", "pg.pirb_minor 2 (no reader accepts it)");
+    t.replace(t.find("pg.pirb_minor = 0 : i64"), 23, "pg.pirb_minor = 3 : i64");
+    expectExport(t, "pg.pirb_minor 3 is not a supported PIRB minor version", "pg.pirb_minor 3 (no reader accepts it)");
     t = variant({});
     const std::string entryAttr = "pg.entry = @\"f0.main\"";
     t.replace(t.find(entryAttr), entryAttr.size(), "pg.entry = 5 : i64");

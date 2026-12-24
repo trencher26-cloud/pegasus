@@ -365,6 +365,7 @@ impl<'m> Interp<'m> {
                 (o, x) => return Err(format!("invalid operand for {o:?}: {x:?}")),
             },
             InstKind::Cmp { op, a, b } => Val::Bool(cmp(*op, &self.get(*a), &self.get(*b))?),
+            InstKind::Conv { a, to } => conv(self.get(*a), to)?,
             InstKind::Cast { a, to } => cast(self.get(*a), to)?,
             InstKind::Borrow { slot, path, .. } => {
                 let base = self.stack.last().unwrap().slots[*slot as usize].clone();
@@ -862,6 +863,50 @@ fn cast(a: Val, to: &Type) -> R<Val> {
         (Val::Int(b, _), Type::Char) => Val::Char(char::from_u32(b as u32).ok_or("invalid char")?),
         (v, t) => return Err(format!("unsupported cast of {v:?} to {t:?}")),
     })
+}
+
+/// `conv`: exactly Rust's `as` between number types.
+fn conv(a: Val, to: &Type) -> R<Val> {
+    let to_int = |x: f64, t: IntTy| {
+        // Truncation toward zero, clamped; NaN is 0. A float is at least as
+        // coarse as i128/u128 near their limits, so clamping there and then to
+        // the narrower type is exact.
+        if t.signed() {
+            let (lo, hi) = (t.min(), t.max() as i128);
+            from_i((x as i128).clamp(lo, hi), t)
+        } else {
+            (x as u128).min(t.max())
+        }
+    };
+    Ok(match (a, to) {
+        (Val::Int(b, t), Type::Int(u)) => Val::Int(from_i(sval_or_bits(b, t), *u), *u),
+        (Val::Int(b, t), Type::Float(FloatTy::F64)) => Val::F64(if t.signed() {
+            sval(b, t) as f64
+        } else {
+            b as f64
+        }),
+        (Val::Int(b, t), Type::Float(FloatTy::F32)) => Val::F32(if t.signed() {
+            sval(b, t) as f32
+        } else {
+            b as f32
+        }),
+        (Val::F64(x), Type::Int(u)) => Val::Int(to_int(x, *u), *u),
+        (Val::F32(x), Type::Int(u)) => Val::Int(to_int(x as f64, *u), *u),
+        (Val::F64(x), Type::Float(FloatTy::F64)) => Val::F64(x),
+        (Val::F64(x), Type::Float(FloatTy::F32)) => Val::F32(x as f32),
+        (Val::F32(x), Type::Float(FloatTy::F64)) => Val::F64(x as f64),
+        (Val::F32(x), Type::Float(FloatTy::F32)) => Val::F32(x),
+        (v, t) => return Err(format!("unsupported conversion of {v:?} to {t:?}")),
+    })
+}
+
+/// The bits of an integer, sign-extended to 128 if its type is signed.
+fn sval_or_bits(b: u128, t: IntTy) -> i128 {
+    if t.signed() {
+        sval(b, t)
+    } else {
+        b as i128
+    }
 }
 
 /// Render a value for display, using the module's type names.

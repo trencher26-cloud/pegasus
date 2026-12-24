@@ -155,7 +155,8 @@ mutable place: a mutable local, or a field/element of one (T060, T061).
 (same signedness, or unsigned to strictly wider signed); integer to float
 when exact (≤ 8 value bits → f16/bf16, ≤ 24 → f32, ≤ 53 → f64); float
 widening; `bool` to any integer; `char` to an integer with ≥ 21 value bits;
-`u8` to `char`. Anything else is T090.
+`u8` to `char`. Anything else is T090; for other conversions between numbers
+see §4.8.
 
 ### 4.5 Calls
 
@@ -191,6 +192,28 @@ was moved away (O001). `x` is evaluated as usual: `grid[i].len` checks `i`.
 
 A struct field named `len` and a trait method `len()` are unrelated and keep
 their meaning, also when the trait is implemented for `str` or an array.
+
+### 4.8 Checked conversions
+
+On a value `x` of an integer type, `f32` or `f64`, `x.to_T()` converts to any
+of these types `T` and gives an `Option<T>`: `Some` of the converted value, or
+`None` if it does not fit. The names are `to_i8` … `to_i128`, `to_isize`,
+`to_u8` … `to_u128`, `to_usize`, `to_f32` and `to_f64`.
+
+| From | To | `Some` | `None` |
+|---|---|---|---|
+| integer | integer | the same number | outside the range of `T` |
+| float | integer | the number without its fraction (toward zero): `(-0.9).to_u8()` is `Some(0)` | that integer is outside the range of `T`; NaN; infinities |
+| integer | float | the nearest value of `T`, ties to even | rounding would give infinity (only `u128` to `f32`) |
+| float | float | the nearest value of `T`, ties to even; NaN and infinities stay | a finite number that rounds to infinity |
+
+So a conversion to a float can round: `9007199254740993u64.to_f64()` is
+`Some(9007199254740992.0)`. A conversion that must be exact is written `as`,
+which the compiler accepts only if it always is (§4.4).
+
+The conversions are found before trait methods, like inherent methods (§4.5).
+The type of `x` must be known (T050): `let x = 5` followed by `x.to_u8()` needs
+`5i32` or an annotation.
 
 ## 5. Patterns
 
