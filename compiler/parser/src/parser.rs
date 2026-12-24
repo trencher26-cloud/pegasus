@@ -50,6 +50,8 @@ pub struct Parser<'a> {
     /// been consumed normally.
     suppress: bool,
     diags: Vec<Diagnostic>,
+    /// See `Module::attributes`.
+    attributes: Vec<(Span, Vec<String>)>,
     /// Consumed opening delimiters, represented by parser-token indices. This
     /// remains accurate while parsing and while recovery skips malformed text.
     delimiters: Vec<usize>,
@@ -169,6 +171,7 @@ fn parse_on_this_thread(src: &[u8], lexed: &Lexed, kept: &[usize]) -> (Module, V
         depth: 0,
         suppress: false,
         diags: Vec::new(),
+        attributes: Vec::new(),
         delimiters: Vec::new(),
         braces: Vec::new(),
         fatal_recovery: false,
@@ -210,6 +213,7 @@ impl<'a> Parser<'a> {
             depth,
             suppress: false,
             diags: Vec::new(),
+            attributes: Vec::new(),
             delimiters: Vec::new(),
             braces: Vec::new(),
             fatal_recovery: false,
@@ -743,7 +747,10 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Module { items }
+        Module {
+            items,
+            attributes: std::mem::take(&mut self.attributes),
+        }
     }
 
     fn error_item(&self, start: u32) -> Item {
@@ -1006,11 +1013,9 @@ impl<'a> Parser<'a> {
         if self.tok().kind == Kind::Newline {
             self.bump();
         }
-        Ok(Attribute {
-            span: self.span_from(start),
-            path,
-            args,
-        })
+        let span = self.span_from(start);
+        self.attributes.push((span, path.clone()));
+        Ok(Attribute { span, path, args })
     }
 
     /// path ::= path_start ( "." name )*
@@ -2771,6 +2776,7 @@ impl<'a> Parser<'a> {
         let failed = result.is_err() || !sub.diags.is_empty();
         self.fatal_recovery |= sub.diags.iter().any(|d| d.code == "P018");
         self.diags.append(&mut sub.diags);
+        self.attributes.append(&mut sub.attributes);
         if failed {
             return Err(());
         }
@@ -2884,6 +2890,7 @@ mod recovery_cursor_tests {
                 depth: 0,
                 suppress: false,
                 diags: Vec::new(),
+                attributes: Vec::new(),
                 delimiters: Vec::new(),
                 braces: Vec::new(),
                 fatal_recovery: false,

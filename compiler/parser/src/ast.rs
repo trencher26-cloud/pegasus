@@ -10,6 +10,9 @@ pub type Span = (u32, u32);
 #[derive(Debug, Clone, PartialEq)]
 pub struct Module {
     pub items: Vec<Item>,
+    /// Every attribute of the file, wherever it stands, in source order: its
+    /// span and path. A check of all attributes cannot forget a place.
+    pub attributes: Vec<(Span, Vec<String>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -943,3 +943,14 @@ fn unclosed_brace_consumes_the_rest_of_the_file_by_design() {
     assert!(!errors(src).is_empty());
     assert!(!top_level_fn_names(src).iter().any(|n| n == "good"));
 }
+
+#[test]
+fn every_attribute_is_recorded() {
+    // `Module::attributes` holds each attribute once, in source order, also
+    // from a function body and from an interpolated expression.
+    let m = ok("@a\nstruct S {\n    @b(1)\n    x: i32\n}\n\
+                @c.d\n@e(k: 2)\nfn f() {\n    @g let x = 1\n    \
+                let s = \"{if a { @h let y = 2; y } else { 1 }}\"\n}\n");
+    let names: Vec<String> = m.attributes.iter().map(|(_, p)| p.join(".")).collect();
+    assert_eq!(names, ["a", "b", "c.d", "e", "g", "h"]);
+}
