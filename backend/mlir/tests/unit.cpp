@@ -443,6 +443,19 @@ int main() {
     CHECK(fastPaths("%x", mul) == 1, "a branch on a bit of data computes both arms ahead");
     CHECK(fastPaths("%i", mul) == 0, "but not on the bit of a counter");
     CHECK(fastPaths("%x", mul, "  %c = llvm.icmp \"ult\" %x, %y : i64\n") == 0, "nor on a comparison");
+    // `x op c1 pred c2`: only a `c2` the operation can give tests a bit.
+    auto bit = [&](const std::string &op, int c1, const std::string &pred, int c2) {
+      return fastPaths("%x", mul, "  %k1 = llvm.mlir.constant(" + std::to_string(c1) + " : i64) : i64\n  %k2 = llvm.mlir.constant(" +
+                                      std::to_string(c2) + " : i64) : i64\n  %q = llvm." + op + " %x, %k1 : i64\n  %c = llvm.icmp \"" +
+                                      pred + "\" %q, %k2 : i64\n");
+    };
+    CHECK(bit("urem", 2, "eq", 0) == 1 && bit("urem", 2, "ne", 1) == 1, "x % 2 is 0 or 1");
+    CHECK(bit("urem", 2, "eq", 7) == 0 && bit("urem", 2, "ne", 2) == 0 && bit("urem", 2, "eq", -1) == 0, "and nothing else");
+    CHECK(bit("srem", 2, "eq", 0) == 1 && bit("srem", 2, "eq", 1) == 1 && bit("srem", 2, "eq", -1) == 1, "signed x % 2 is 0, 1 or -1");
+    CHECK(bit("srem", 2, "eq", 7) == 0 && bit("srem", 2, "eq", -2) == 0, "and nothing else");
+    CHECK(bit("and", 8, "eq", 0) == 1 && bit("and", 8, "ne", 8) == 1, "x & 8 is 0 or 8");
+    CHECK(bit("and", 8, "eq", 1) == 0 && bit("and", 8, "ne", 7) == 0, "and nothing else");
+    CHECK(bit("and", 6, "eq", 0) == 0 && bit("and", 6, "eq", 6) == 0 && bit("urem", 4, "eq", 0) == 0, "two bits are no single bit");
     CHECK(fastPaths("%x", "  %t = llvm.call @other(%x) : (i64) -> i64\n") == 0, "nor with a call in an arm");
     CHECK(fastPaths("%x", "  %t = llvm.udiv %x, %y : i64\n") == 0, "nor with a division that could trap");
     CHECK(fastPaths("%x", "  %t = llvm.shl %x, %y : i64\n") == 0, "nor with a shift that could be undefined");

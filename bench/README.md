@@ -16,6 +16,29 @@ amounts and call depth.
 - The large-value threshold counts scalars, not bytes. It is a measured
   heuristic for x86-64, to be measured again for another target.
 
+## Build time, 2026-12-24
+
+`tools/build_time.py`, best of 7 runs, in ms. The frontend is the same for both
+backends; clang includes the link. The generated programs have the given number
+of functions, each with a loop, branches, checks, a struct and calls.
+
+| Program | frontend | emit: direct / MLIR | clang: direct / MLIR | total: direct / MLIR | change | size: direct / MLIR |
+|---|---|---|---|---|---|---|
+| smallest benchmark (fib) | 3 | 3 / 7 | 44 / 44 | 50 / 55 | +10 % | 29 / 29 KiB |
+| largest benchmark (enum_large) | 5 | 4 / 13 | 84 / 85 | 92 / 102 | +11 % | 29 / 29 KiB |
+| 10 functions | 5 | 4 / 15 | 114 / 113 | 123 / 133 | +8 % | 34 / 33 KiB |
+| 100 functions | 21 | 14 / 93 | 791 / 771 | 826 / 885 | +7 % | 56 / 56 KiB |
+| 400 functions | 71 | 41 / 325 | 3100 / 2830 | 3211 / 3226 | 0 % | 140 / 139 KiB |
+
+MLIR lowering takes about eight times as long as the direct emitter on the large
+programs, but clang dominates, and has slightly less to do afterwards.
+Executables have the same size.
+
+Availability: `pegasus-mlir` is built only with the pinned LLVM/MLIR package (a
+download of 751 MB on Linux, 614 MB on Windows) and is a 28 MB executable. The
+direct emitter needs a C++17 compiler and is 0.5 MB. So it stays the default;
+`--backend=mlir` selects the optimized path, and `--backend=direct` always works.
+
 ## PIR0.6j, 2026-12-24 (both arms ahead)
 
 `baseline.json` holds the numbers of `main` before this change (`3242211`);
