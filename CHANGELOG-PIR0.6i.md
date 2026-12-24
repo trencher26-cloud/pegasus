@@ -16,7 +16,7 @@ instruction set and the PIRB format are untouched.
 - **The depth limit, visible only within reach of it:** a function that now
   takes all its parameters by value needs no `.value` wrapper when used as a
   function value. The wrapper counted as a call, so recursion through such
-  function values gets up to a third deeper before it traps. The interpreter
+  function values gets up to twice as deep before it traps. The interpreter
   and both backends still trap at the same call.
 
 ## Tests
