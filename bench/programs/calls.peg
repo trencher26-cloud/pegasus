@@ -1,0 +1,18 @@
+// Recursive calls that pass a small struct and two integers down.
+struct Box4 {
+    lo: i64
+    hi: i64
+    seed: i64
+    step: i64
+}
+impl Copy for Box4 {}
+
+fn walk(b: Box4, depth: i64, key: i64) -> i64 {
+    if depth == 0 {
+        return (b.seed ^ key) +% b.lo
+    }
+    let l = walk(b, depth - 1, key *% 31 +% b.step)
+    let r = walk(b, depth - 1, key ^ b.hi)
+    l +% r *% 3
+}
+fn main() -> i64 = walk(Box4 { lo: 3, hi: 1000003, seed: 77, step: 13 }, 26, 1)

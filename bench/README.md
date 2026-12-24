@@ -16,6 +16,29 @@ amounts and call depth.
 - The large-value threshold counts scalars, not bytes. It is a measured
   heuristic for x86-64, to be measured again for another target.
 
+## PIR0.6i, 2026-12-24 (small parameters by value)
+
+Same machine and method; the frontend before and after, with the same
+backends, in ms:
+
+| Program | C | before (direct) | before (MLIR) | direct | MLIR |
+|---|---|---|---|---|---|
+| calls (new) | 211 | 347 | 345 | 263 | 261 |
+| fib | 112 | 236 | 234 | 227 | 227 |
+
+The other eight changed by less than 3 %. Limits of 1, 2 and 4 scalars gave the
+same times for `calls` and `fib`: the gain comes from single integers.
+
+Where the rest goes, measured by changing one thing at a time:
+
+- **fib:** 227 ms, or 180 ms without the depth check. Most of the rest is
+  presumably the overflow checks; they also rule out the rewriting that C allows.
+- **collatz:** C computes both arms and selects one without a branch. Pegasus
+  cannot, because `3 * n + 1` may trap.
+- **enum_small:** the two backends emit the same loop with its blocks in
+  another order. Alignment flags alone move it between 305 and 511 ms, so the
+  13 % "regression" of PIR0.6h was code placement, not generated code.
+
 ## PIR0.6h, 2026-12-24 (call depth)
 
 Same machine; C, the previous direct emitter and the new code run in turns,
@@ -33,8 +56,7 @@ best of 13 runs each, in ms:
 | sieve | 103 | 155 | 154 | 113 |
 | strings | 1059 | 243 | 243 | 243 |
 
-Largest costs left: `fib` (2.1 times C: arguments passed by address, DEFERRED
-NATIVE-12) and `collatz` (1.8 times: overflow checks that C does not make).
+Largest costs left: `fib` (2.1 times C; see PIR0.6i for where it goes) and `collatz` (1.8 times: overflow checks that C does not make).
 
 ## PIR0.6g, 2026-12-24 (128-bit division)
 

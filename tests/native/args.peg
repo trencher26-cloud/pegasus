@@ -1,0 +1,37 @@
+//@ result: (501, 202, 901, 501, 102, 7)
+// An `in` argument that names a place is chosen in its turn but read when the
+// call starts, also when it is passed by value (spec/pir.md §2.1). Any other
+// argument is read as it is evaluated.
+
+fn f(x: u64, y: u64) -> u64 = x * 100 + y
+
+fn bump(x: inout u64) -> u64 {
+    x = x + 1
+    x
+}
+
+fn at(a: [u64; 3], i: usize) -> in u64 = a[i]
+
+fn leave() -> u64 {
+    var a: [u64; 3] = [1, 2, 3]
+    f(a[0], if a[1] == 2 { return 7 } else { 1 })
+}
+
+fn main() -> (u64, u64, u64, u64, u64, u64) {
+    var x: u64 = 1
+    let assigned = f(x, { x = 5
+        1 })
+    x = 1
+    let bumped = f(x, bump(&x))
+    var a: [u64; 3] = [1, 2, 3]
+    var i: usize = 0
+    let element = f(a[i], { i = 2
+        a[0] = 9
+        1 })
+    a[1] = 1
+    let borrowed = f(at(a, 1), { a[1] = 5
+        1 })
+    x = 1
+    let computed = f(x + 0, bump(&x))
+    (assigned, bumped, element, borrowed, computed, leave())
+}
