@@ -1,0 +1,14 @@
+// A branch on a random bit whose arms add and subtract with checks.
+fn main() -> u64 {
+    var x: u64 = 88172645463325252
+    var acc: u64 = 1000000000000
+    var i: u64 = 0
+    while i < 100000000 {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        if x & 1 == 0 { acc += x & 255 } else { acc -= x & 127 }
+        i += 1
+    }
+    acc
+}

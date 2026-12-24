@@ -3,13 +3,20 @@
 
     bench.py <pegasus> <pegasus-native> <runtime> [--mlir PEGASUS_MLIR]
              [--clang CLANG] [--runs N] [--timeout S] [--only NAME,...]
-             [--json FILE]
+             [--json FILE] [--baseline FILE]
 
 For every bench/programs/NAME.peg and its C twin NAME.c: the time of each
 compilation stage, the size of the executable, and the median run time. The
 outputs of all executables must agree (floats to 12 digits), so a benchmark
 is also a correctness check. Exit status 1 if one fails, differs or exceeds
-the timeout. C is the yardstick, not the goal: Pegasus also checks overflow,
+the timeout. The executables of a program run in turns, so that a slow spell
+of the machine hits all of them alike.
+
+--baseline compares with a file written by --json (bench/baseline.json is the
+committed one). It compares best run times divided by the C twin's best time,
+which carries over between similar machines where seconds do not. It reports and
+never fails: moving a loop in memory alone can change a time (NATIVE-13).
+C is the yardstick, not the goal: Pegasus also checks overflow,
 bounds and call depth.
 """
 import argparse, glob, json, os, platform, statistics, subprocess, sys, tempfile, time
@@ -40,6 +47,21 @@ def same(a, b):
         return False
 
 
+def compare(results, base, kinds):
+    """Best time over the C twin's best time: the baseline's, and now."""
+    print("\n| Program | " + " | ".join(f"{k} / C, baseline | now | change" for k in kinds) + " |")
+    print("|---" + "|---|---|---" * len(kinds) + "|")
+    for name, res in results.items():
+        cells = []
+        for k in kinds:
+            try:
+                was, now = (x[k]["run_min_s"] / x["c"]["run_min_s"] for x in (base.get(name, {}), res))
+                cells += [f"{was:.2f}×", f"{now:.2f}×", f"{(now / was - 1) * 100:+.0f} %"]
+            except KeyError:  # new, failed or not in the baseline
+                cells += ["—", "—", "—"]
+        print(f"| {name} | " + " | ".join(cells) + " |")
+
+
 def main():
     ap = argparse.ArgumentParser()
     for x in ("pegasus", "native", "runtime"):
@@ -50,6 +72,7 @@ def main():
     ap.add_argument("--timeout", type=float, default=60)
     ap.add_argument("--only")
     ap.add_argument("--json")
+    ap.add_argument("--baseline")
     a = ap.parse_args()
     work = tempfile.mkdtemp(prefix="pg-bench-")
     libs = [] if os.name == "nt" else ["-lm"]
@@ -74,18 +97,27 @@ def main():
                     m["clang_s"], _ = timed(
                         [a.clang, "-O2", "-Wno-override-module", "-o", exe, base + ".ll", a.runtime] + libs, a.timeout)
                 m["size"] = os.path.getsize(exe)
-                times, out = [], None
-                for _ in range(a.runs):
-                    t, out = timed([exe], a.timeout)
-                    times.append(t)
-                m["run_s"], m["run_min_s"] = statistics.median(times), min(times)
-                if want is None:
-                    want = out
-                elif not same(out, want):
-                    raise Failed(f"output {out[:80]!r}, the C twin prints {want[:80]!r}")
             except Failed as e:
                 m["error"] = str(e)
                 bad.append(f"{name} [{kind}]: {e}")
+        times = {kind: [] for kind in res}
+        for _ in range(a.runs):
+            for kind, m in res.items():
+                if "error" in m:
+                    continue
+                try:
+                    t, out = timed([os.path.join(work, f"{name}.{kind}.exe")], a.timeout)
+                    times[kind].append(t)
+                    if kind == "c":
+                        want = out
+                    elif want is not None and not same(out, want):
+                        raise Failed(f"output {out[:80]!r}, the C twin prints {want[:80]!r}")
+                except Failed as e:
+                    m["error"] = str(e)
+                    bad.append(f"{name} [{kind}]: {e}")
+        for kind, m in res.items():
+            if "error" not in m:
+                m["run_s"], m["run_min_s"] = statistics.median(times[kind]), min(times[kind])
         print(f"{name}: done", file=sys.stderr)
     kinds = ["direct"] + (["mlir"] if a.mlir else [])
     build = lambda m: sum(m.get(k, 0) for k in ("frontend_s", "emit_s", "clang_s"))
@@ -100,6 +132,8 @@ def main():
             ratio = "—" if "error" in m or "error" in c else f"{m['run_s'] / c['run_s']:.2f}×"
             cells += [show(m, lambda m: f"{m['run_s']:.3f} s"), ratio, show(m, lambda m: f"{build(m):.2f} s")]
         print(f"| {name} | " + " | ".join(cells) + " |")
+    if a.baseline:
+        compare(results, json.load(open(a.baseline, encoding="utf-8"))["results"], kinds)
     if a.json:
         with open(a.json, "w", encoding="utf-8") as f:
             json.dump({"machine": platform.processor() or platform.machine(), "system": platform.system(),

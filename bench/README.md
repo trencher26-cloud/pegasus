@@ -16,6 +16,35 @@ amounts and call depth.
 - The large-value threshold counts scalars, not bytes. It is a measured
   heuristic for x86-64, to be measured again for another target.
 
+## PIR0.6j, 2026-12-24 (both arms ahead)
+
+`baseline.json` holds the numbers of `main` before this change (`3242211`);
+`bench.py --baseline bench/baseline.json` compares with it, as times divided by
+the C twin's. The executables of a program now run in turns; two runs of
+unchanged code agreed within 2 %.
+
+| Program | C | direct | MLIR before | MLIR |
+|---|---|---|---|---|
+| collatz | 306 ms | 544 ms | 608 ms | 265 ms |
+| bits (new) | 230 ms | 526 ms | 526 ms | 281 ms |
+
+The other programs did not change measurably on the MLIR path. `collatz` first
+seemed limited by its overflow checks: without them it ran in 300 ms. The checks
+themselves are cheap; what cost time was the unpredictable branch they keep LLVM
+from removing.
+
+**Why the pass is narrow.** Applied to every condition, with a limit of eight
+operations, it made programs with predictable branches slower (ms, MLIR path):
+
+| Condition | Before | Both arms ahead |
+|---|---|---|
+| `if acc > r { acc - r } else { 0 }` | 255 | 752 |
+| `if i & 1023 == 0 { … }`, rarely true | 192 | 515 |
+| `if i & 1 == 0 { … }`, `i` a counter | 340 | 553 |
+
+Seven operations, a signed `collatz`, already lost a little (242 to 257 ms),
+hence the limit of six.
+
 ## PIR0.6i, 2026-12-24 (small parameters by value)
 
 Same machine and method; the frontend before and after, with the same

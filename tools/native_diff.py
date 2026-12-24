@@ -53,6 +53,7 @@ ALLOWED = {
     "places": {"match"},
     "div128": {"match"},
     "depth": {"match"},
+    "branches": {"match"},
     "calls": {"match"},
     "large": {"match"},
     "mutated": {"match", "unsupported", "step-limit", "no-main"},
@@ -701,6 +702,98 @@ class Gen:
         return "\n".join(src)
 
 
+def branch_program(r):
+    """Branches on a bit of data whose arms compute and check, and arithmetic
+    with a constant: the MLIR path computes both arms ahead (spec/mlir.md §6)
+    and tests a constant operand's overflow by a comparison. Operands sit at
+    the edges, so that an arm not taken would often trap: it must not, and the
+    arm taken must trap as in the interpreter."""
+    t = r.choice([k for k in INT_TYPES for _ in range(4 if k in ("i32", "u32", "i64", "u64") else 1)])
+    signed, w = INT_TYPES[t]
+    lo, hi = rng(t)
+    small = lambda: r.choice([1, 2, 3, 5, 7, 10, 31, 100] + ([-1, -2, -3, -10] if signed else []))
+
+    def edges(op, c):
+        """The largest and smallest x for which `x op c` fits."""
+        if op == "+":
+            return min(hi, hi - c), max(lo, lo - c)
+        if op == "-":
+            return min(hi, hi + c), max(lo, lo + c)
+        a, b = (hi, lo) if c > 0 else (lo, hi)  # toward zero
+        q = lambda n: abs(n) // abs(c) * (1 if (n < 0) == (c < 0) else -1)
+        return min(hi, q(a)), max(lo, q(b))
+
+    fs, probes = [], []
+    for k in range(4):
+        op, c = r.choice("***+-"), small()
+        if r.random() < 0.3:
+            c = r.randint(max(lo, -hi), hi) or 1
+        swap = op != "-" and r.random() < 0.3
+        fs.append(f"fn k{k}(x: {t}) -> {t} = " + (f"{lit(c, t)} {op} x\n" if swap else f"x {op} {lit(c, t)}\n"))
+        top, bottom = edges(op, c)
+        probes += [(k, x) for x in {top, bottom, max(top - 1, bottom)}]
+        probes += [(k, x) for x in (top + 1, bottom - 1) if lo <= x <= hi and r.random() < 0.02]
+    r.shuffle(probes)
+
+    factors = [1]
+
+    def arm(v):
+        if r.random() < 0.4:  # the second check fails where the first just passes
+            c = r.choice([2, 3, 5, 10])
+            factors.append(c)
+            return f"{v} * {c} {r.choice('+-') if signed else '+'} {r.randint(1, 9)}"
+        e = r.choice([v, "x", "acc", v])
+        for _ in range(r.randint(1, 3)):
+            c = abs(small())
+            e = r.choice([f"({e} * {c})", f"({e} + {c})", f"({e} - {c})", f"({e} / {r.choice([2, 4, 8, 3])})",
+                          f"({e} +% {c})", f"({c} * {e})", f"({e} + y)", f"({e} >> {r.randrange(w)})", f"({e} ^ y)"])
+        return e
+
+    def cond():
+        k = r.randrange(w - 1)
+        return r.choice([lambda: "x % 2 == 0", lambda: "x % 2 != 0", lambda: "x & 1 == 1", lambda: "x & 1 == 0",
+                         lambda: f"(x >> {k}) & 1 == 0", lambda: f"x & {1 << k} != 0", lambda: "n & 1 == 0", lambda: "acc & 1 == 0",
+                         lambda: "x > y"])()
+
+    def stmt(d=0):
+        c = r.random()
+        if c < 0.45:
+            return f"acc = if {cond()} {{ {arm('x')} }} else {{ {arm('acc')} }}"
+        if c < 0.6:
+            return f"if {cond()} {{ acc = {arm('acc')} }}"
+        if c < 0.75:
+            return f"if {cond()} {{ acc = {arm('x')} }} else {{ hits += 1 }}"
+        if c < 0.85:
+            return f"if {cond()} {{ x = {arm('x')} }} else {{ x = {arm('x')} }}"
+        if c < 0.95 and d < 2:
+            return f"if {cond()} {{ {stmt(d + 1)} }} else {{ {stmt(d + 1)} }}"
+        return "let t = acc\n        acc = x\n        x = t"
+
+    calls = "".join(f"    out = out *% 31 +% k{k}({lit(x, t)})\n" for k, x in probes)
+    body = "\n        ".join(stmt() for _ in range(r.randint(1, 3)))
+    n = 6  # written `(n < 6)`: DEFERRED GRAMMAR-B
+    data = [r.randint(0, 100 if w > 8 else 12) for _ in range(n)]
+    if r.random() < 0.6:  # one value at an edge, on either side of it
+        c = r.choice(factors)
+        data[r.randrange(n)] = min(hi, max(lo, r.choice([lo, hi] + [hi // c] * 4 + [-(-lo // c)] * 2) + r.choice([-2, -1, 0, 0, 0, 1])))
+    if r.random() < 0.4:
+        # Aimed: the second check of one arm fails for one value; that arm is
+        # taken (a trap) or not (no trap), and is the first or the second.
+        c = r.choice([2, 3, 5, 7])
+        edge = hi // c
+        first, second = f"x * {c} + {r.randint(hi - edge * c + 1, hi - edge * c + 9)}", r.choice(["x / 2", "x ^ 1", "acc ^ y", "(x / 4) + 1"])
+        if r.random() < 0.5:
+            first, second = second, first
+        body = f"acc = if x & 1 == {r.randrange(2)} {{ {first} }} else {{ {second} }}" + ("" if r.random() < 0.7 else f"\n        {body}")
+        data = [r.randint(0, 9) for _ in range(n)]
+        data[r.randrange(n)] = edge
+    return ("".join(fs) + f"fn run(xs: [{t}; {n}], y: {t}) -> ({t}, u32) {{\n    var acc: {t} = {r.randint(0, 40)}\n"
+            f"    var hits: u32 = 0\n    var n: usize = 0\n    while (n < {n}) {{\n        var x = xs[n]\n        {body}\n"
+            f"        n += 1\n    }}\n    (acc, hits)\n}}\n"
+            f"fn main() -> ({t}, ({t}, u32), ({t}, u32)) {{\n    var out: {t} = 1\n{calls}"
+            f"    let a = run([1, 2, 3, 4, 5, 6], 1)\n    let b = run([{', '.join(lit(x, t) for x in data)}], {r.randint(0, 9)})\n    (out, a, b)\n}}\n")
+
+
 def call_program(r):
     """Calls whose later arguments write what earlier ones name. Returns the
     program and its answer, worked out here from the rule of spec/pir.md
@@ -859,6 +952,7 @@ def main():
     ap.add_argument("--places", type=int, default=0)
     ap.add_argument("--div128", type=int, default=0)
     ap.add_argument("--depth", type=int, default=0)
+    ap.add_argument("--branches", type=int, default=0)
     ap.add_argument("--calls", type=int, default=0)
     ap.add_argument("--large", type=int, default=0)
     ap.add_argument("--seed", type=int, default=1)
@@ -924,6 +1018,12 @@ def main():
         open(p, "w", encoding="utf-8").write(src)
         st, d = run.compare(p)
         tally("depth", st, d, f"dep{k}", src)
+    for k in range(a.branches):
+        src = branch_program(r)
+        p = os.path.join(work, f"br{k}.peg")
+        open(p, "w", encoding="utf-8").write(src)
+        st, d = run.compare(p)
+        tally("branches", st, d, f"br{k}", src)
     for k in range(a.calls):
         src, want = call_program(r)
         p = os.path.join(work, f"call{k}.peg")

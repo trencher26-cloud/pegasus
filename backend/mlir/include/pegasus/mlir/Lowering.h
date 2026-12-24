@@ -35,6 +35,10 @@ struct LowerResult {
 // Lower `mod` in place to the LLVM dialect, with the C entry point `main`.
 LowerResult lowerToLLVM(mlir::ModuleOp mod);
 
+// Optimize a lowered module: only what LLVM -O2 does not do by itself, never
+// changing what the program does (spec/mlir.md §6). False if a pass failed.
+bool optimize(mlir::ModuleOp mod);
+
 // Translate a module in the LLVM dialect to textual LLVM IR.
 bool translateToLLVMIR(mlir::ModuleOp mod, std::string &ir, std::string &error);
 

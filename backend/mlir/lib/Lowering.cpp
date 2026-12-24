@@ -1211,6 +1211,16 @@ struct ConstLowering : Pat<ConstOp> {
 struct BinLowering : Pat<BinOp> {
   using Pat::Pat;
 
+  // The integer constant `v` is, in its own width.
+  static bool constant(Value v, APInt &c) {
+    auto op = v.getDefiningOp<ConstOp>();
+    auto n = op ? dyn_cast<IntegerAttr>(op.getValue()) : IntegerAttr();
+    auto t = dyn_cast<IntType>(v.getType());
+    if (!n || !t) return false;
+    c = n.getValue().zextOrTrunc(t.getBits());
+    return true;
+  }
+
   // IEEE 754 arithmetic, never fast-math. `%` and `**` are computed in f64
   // and rounded, as the interpreter does.
   LogicalResult floats(BinOp op, OpAdaptor a, FloatType ft, ConversionPatternRewriter &rw) const {
@@ -1295,12 +1305,33 @@ struct BinLowering : Pat<BinOp> {
         else r = sg ? rw.create<LLVM::SSubSat>(l, T, x, y).getResult() : rw.create<LLVM::USubSat>(l, T, x, y).getResult();
       } else {
         Type pair = LLVM::LLVMStructType::getLiteral(rw.getContext(), {T, lib.i(1)});
-        Value p;
-        if (k == "add") p = sg ? rw.create<LLVM::SAddWithOverflowOp>(l, pair, x, y).getResult() : rw.create<LLVM::UAddWithOverflowOp>(l, pair, x, y).getResult();
+        // With a constant operand the overflow is a comparison of the other
+        // one: cheaper than a double-width product, and LLVM can combine it
+        // with other comparisons. (For a signed sum the flag is cheaper.)
+        APInt c;
+        Value x0 = x;
+        bool cy = constant(op.getRhs(), c), cm = k == "mul" && (cy || constant(op.getLhs(), c)) && !c.isZero() && !(sg && c.isAllOnes());
+        Value p, o, v;
+        if (cm) {
+          if (!cy) x0 = y;
+          APInt mx = sg ? APInt::getSignedMaxValue(w) : APInt::getMaxValue(w), mn = sg ? APInt::getSignedMinValue(w) : APInt(w, 0);
+          APInt hi = sg ? (c.isNegative() ? mn : mx).sdiv(c) : mx.udiv(c), lo = sg ? (c.isNegative() ? mx : mn).sdiv(c) : mn;
+          Value d = sg ? rw.create<LLVM::SubOp>(l, x0, lib.cint(rw, l, w, lo)).getResult() : x0;
+          o = rw.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::ugt, d, lib.cint(rw, l, w, hi - lo));
+          v = rw.create<LLVM::MulOp>(l, x, y);
+        } else if (k == "add" && !sg && (cy || constant(op.getLhs(), c))) {
+          o = rw.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::ugt, cy ? x : y, lib.cint(rw, l, w, ~c));
+          v = rw.create<LLVM::AddOp>(l, x, y);
+        } else if (k == "sub" && !sg && cy) {
+          o = rw.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::ult, x, lib.cint(rw, l, w, c));
+          v = rw.create<LLVM::SubOp>(l, x, y);
+        } else if (k == "add") p = sg ? rw.create<LLVM::SAddWithOverflowOp>(l, pair, x, y).getResult() : rw.create<LLVM::UAddWithOverflowOp>(l, pair, x, y).getResult();
         else if (k == "sub") p = sg ? rw.create<LLVM::SSubWithOverflowOp>(l, pair, x, y).getResult() : rw.create<LLVM::USubWithOverflowOp>(l, pair, x, y).getResult();
         else p = sg ? rw.create<LLVM::SMulWithOverflowOp>(l, pair, x, y).getResult() : rw.create<LLVM::UMulWithOverflowOp>(l, pair, x, y).getResult();
-        Value o = rw.create<LLVM::ExtractValueOp>(l, p, ArrayRef<int64_t>{1});
-        Value v = rw.create<LLVM::ExtractValueOp>(l, p, ArrayRef<int64_t>{0});
+        if (p) {
+          o = rw.create<LLVM::ExtractValueOp>(l, p, ArrayRef<int64_t>{1});
+          v = rw.create<LLVM::ExtractValueOp>(l, p, ArrayRef<int64_t>{0});
+        }
         if (ov == "trap") {
           lib.check(rw, l, rw.create<LLVM::XOrOp>(l, o, lib.ctrue(rw, l)), ovmsg);
           r = v;
@@ -1321,8 +1352,12 @@ struct BinLowering : Pat<BinOp> {
       }
     } else if (k == "div" || k == "rem") {
       bool div = k == "div";
-      Value nz = rw.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::ne, y, lib.cint(rw, l, w, 0));
-      lib.check(rw, l, nz, div ? "attempt to divide by zero" : "attempt to calculate the remainder with a divisor of zero");
+      APInt d;
+      bool cd = constant(op.getRhs(), d);  // most divisors: nothing to check
+      if (!cd || d.isZero()) {
+        Value nz = rw.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::ne, y, lib.cint(rw, l, w, 0));
+        lib.check(rw, l, nz, div ? "attempt to divide by zero" : "attempt to calculate the remainder with a divisor of zero");
+      }
       // An unsigned division by a constant power of two is a shift.
       if (auto c = op.getRhs().getDefiningOp<ConstOp>(); c && w == 128 && !sg)
         if (auto n = dyn_cast<IntegerAttr>(c.getValue()); n && n.getValue().isPowerOf2()) {
@@ -1342,6 +1377,8 @@ struct BinLowering : Pat<BinOp> {
       };
       if (!sg) {
         r = divide(div ? "udiv" : "urem", x, y);
+      } else if (cd && !d.isAllOnes()) {
+        r = divide(div ? "sdiv" : "srem", x, y);
       } else {
         Value m1 = rw.create<LLVM::ICmpOp>(l, LLVM::ICmpPredicate::eq, y, lib.ones(rw, l, w));
         if (div) {

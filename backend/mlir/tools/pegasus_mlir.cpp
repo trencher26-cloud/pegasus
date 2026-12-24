@@ -108,6 +108,10 @@ int main(int argc, char **argv) {
     case LowerStatus::Failed: return fail("internal error in the MLIR lowering: " + r.message, 4);
     }
     if (mlir::failed(mlir::verify(*mod))) return fail("internal error: the lowered module does not verify", 4);
+    // PEGASUS_MLIR_OPT=0 leaves out our own optimizations (spec/mlir.md §6).
+    const char *opt = std::getenv("PEGASUS_MLIR_OPT");
+    if (!(opt && std::string(opt) == "0") && (!pegasus::pg::optimize(*mod) || mlir::failed(mlir::verify(*mod))))
+      return fail("internal error: optimizing the lowered module failed", 4);
     std::string ir, err;
     if (std::getenv("PEGASUS_MLIR_DUMP")) mod->print(llvm::errs());
     if (!pegasus::pg::translateToLLVMIR(*mod, ir, err)) return fail("internal error: " + err, 4);
