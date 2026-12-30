@@ -56,6 +56,7 @@ ALLOWED = {
     "depth": {"match"},
     "branches": {"match"},
     "equality": {"match"},
+    "ordering": {"match"},
     "prints": {"match"},
     "conversions": {"match"},
     "calls": {"match"},
@@ -827,6 +828,155 @@ def eq_program(r):
     return src, "\n".join(out)
 
 
+def ord_program(r):
+    """`<`, `>`, `<=`, `>=` and `cmp` on random nested types, some with a `cmp`
+    of their own that prints when it runs. Returns the program and its output:
+    this generator orders the values itself, by the first part that differs in
+    declaration order (spec/semantics.md §4.10)."""
+    decls, out = [], []
+
+    # A type is (source, random value, value near another, literal, order),
+    # where the order of two values is -1, 0 or 1.
+    def three(a, b):
+        return (a > b) - (a < b)
+
+    def simple():
+        n, new, lit = r.choice([
+            ("i64", lambda: r.randint(-2, 2), str),
+            ("u8", lambda: r.choice([0, 1, 127, 128, 255]), str),
+            ("i128", lambda: r.choice([-1, 0, 1 << 64, (1 << 64) + 1, -(1 << 90)]), str),
+            ("str", lambda: r.choice(["", "a", "ab", "b", "é", "z"]), lambda v: f'"{v}"'),
+            ("char", lambda: r.choice("axé€"), lambda v: f"'{v}'")])
+        key = (lambda v: v.encode()) if n in ("str", "char") else lambda v: v
+        return n, new, lambda v: new(), lit, lambda a, b: three(key(a), key(b))
+
+    def fields(ts):
+        """The parts `ts` side by side: values are lists."""
+        def near(v):
+            v = list(v)
+            if v:
+                k = r.randrange(len(v))
+                v[k] = ts[k][2](v[k])
+            return v
+
+        def order(a, b):
+            for t, x, y in zip(ts, a, b):
+                o = t[4](x, y)
+                if o:
+                    return o
+            return 0
+        return lambda: [t[1]() for t in ts], near, order
+
+    def custom():
+        k = len(decls)
+        m, down = r.randint(2, 4), r.random() < 0.5
+        a, b = ("other", "self") if down else ("self", "other")
+        decls.append(f"struct C{k} {{\n    id: i64\n    junk: f64\n}}\nimpl Eq for C{k} {{\n    fn eq(self, other: Self) -> bool = self.id % {m} == other.id % {m}\n}}\n"
+                     f"impl Ord for C{k} {{\n    fn cmp(self, other: Self) -> Ordering {{\n        io.print({k})\n        io.print(self.id)\n"
+                     f"        ({a}.id % {m}).cmp({b}.id % {m})\n    }}\n}}\n")
+
+        def order(x, y):
+            out.extend([str(k), str(x[0])])
+            o = three(x[0] % m, y[0] % m)
+            return -o if down else o
+        new = lambda: (r.randint(0, 5), r.choice([0.5, 1.5]))
+        return f"C{k}", new, lambda v: new(), lambda v: f"C{k} {{ id: {v[0]}, junk: {v[1]} }}", order
+
+    def variants(rank, t0, t1):
+        """The order of `Option` and `Result`: variant first, then its value."""
+        def order(a, b):
+            if a[0] != b[0]:
+                return three(rank[a[0]], rank[b[0]])
+            t = (t0, t1)[a[0]]
+            return t[4](a[1], b[1]) if t else 0
+        return order
+
+    def typ(d):
+        c = r.randrange(10) if d < 3 else r.randrange(2) * 9
+        if c == 0:
+            return simple()
+        if c == 9:
+            return custom()
+        if c == 1:
+            t = typ(d + 1)
+            n = r.randint(0, 3)
+            new, near, order = fields([t] * n)
+            return f"[{t[0]}; {n}]", new, near, lambda v: f"[{', '.join(map(t[3], v))}]", order
+        if c == 2:
+            ts = [typ(d + 1) for _ in range(r.randint(2, 3))]
+            new, near, order = fields(ts)
+            return f"({', '.join(t[0] for t in ts)})", new, near, lambda v: f"({', '.join(t[3](x) for t, x in zip(ts, v))})", order
+        if c in (3, 4):
+            t0 = typ(d + 1)
+            t1 = typ(d + 1) if c == 4 else None
+            ts = (t0, t1)
+
+            def new():
+                i = int(r.random() < 0.4)
+                return i, ts[i][1]() if ts[i] else None
+
+            def near(v):
+                return new() if ts[v[0]] is None or r.random() < 0.3 else (v[0], ts[v[0]][2](v[1]))
+            if c == 3:
+                return (f"Option<{t0[0]}>", new, near,
+                        lambda v: f"none<{t0[0]}>()" if v[0] else f"Some({t0[3](v[1])})", variants((0, 1), t0, None))
+            of = f"<{t0[0]}, {t1[0]}>"
+            return (f"Result{of}", new, near,
+                    lambda v: f"{('ok', 'err')[v[0]]}{of}({ts[v[0]][3](v[1])})", variants((0, 1), t0, t1))
+        if c == 5:
+            t = typ(d + 1)
+            new, near, order = fields([t, simple_int])
+            return f"G<{t[0]}>", new, near, lambda v: f"G {{ v: {t[3](v[0])}, n: {v[1]} }}", order
+        if c in (6, 7):
+            ts = [typ(d + 1) for _ in range(r.randint(0, 4))]
+            k = len(decls)
+            decls.append(f"struct S{k} {{\n" + "".join(f"    f{i}: {t[0]}\n" for i, t in enumerate(ts)) + f"}}\nimpl Eq for S{k} {{}}\nimpl Ord for S{k} {{}}\n")
+            new, near, order = fields(ts)
+            return (f"S{k}", new, near,
+                    lambda v: f"S{k} {{ {', '.join(f'f{i}: {t[3](x)}' for i, (t, x) in enumerate(zip(ts, v)))} }}", order)
+        vs = [[typ(d + 1) for _ in range(r.randint(0, 2))] for _ in range(r.randint(1, 4))]
+        k = len(decls)
+        decls.append(f"enum E{k} {{\n" + "".join(
+            f"    V{i}" + (f"({', '.join(t[0] for t in ts)})" if ts else "") + ",\n" for i, ts in enumerate(vs)) +
+            f"}}\nimpl Eq for E{k} {{}}\nimpl Ord for E{k} {{}}\n")
+        parts = [fields(ts) for ts in vs]
+
+        def new():
+            i = r.randrange(len(vs))
+            return i, parts[i][0]()
+
+        def lit(v):
+            ls = [t[3](x) for t, x in zip(vs[v[0]], v[1])]
+            return f"E{k}.V{v[0]}" + (f"({', '.join(ls)})" if ls else "")
+        return (f"E{k}", new, lambda v: new() if r.random() < 0.3 else (v[0], parts[v[0]][1](v[1])), lit,
+                lambda a, b: three(a[0], b[0]) or parts[a[0]][2](a[1], b[1]))
+
+    simple_int = ("i64", lambda: r.randint(0, 2), lambda v: r.randint(0, 2), str, three)
+    yes = lambda v: "true" if v else "false"
+    names = {-1: "Less", 0: "Equal", 1: "Greater"}
+    body = ""
+    for k in range(3):
+        t = typ(0)
+        a = t[1]()
+        b = a if r.random() < 0.25 else t[2](a) if r.random() < 0.8 else t[1]()
+        body += f"    let a{k}: {t[0]} = {t[3](a)}\n    let b{k}: {t[0]} = {t[3](b)}\n"
+        for src, x, y, show in (
+                (f"a{k} < b{k}", a, b, lambda o: yes(o < 0)), (f"a{k} > b{k}", a, b, lambda o: yes(o > 0)),
+                (f"a{k} <= b{k}", a, b, lambda o: yes(o <= 0)), (f"a{k} >= b{k}", a, b, lambda o: yes(o >= 0)),
+                (f"b{k} < a{k}", b, a, lambda o: yes(o < 0)), (f"a{k} <= a{k}", a, a, lambda o: yes(o <= 0)),
+                (f"name(a{k}.cmp(b{k}))", a, b, names.get), (f"name(order(b{k}, a{k}))", b, a, names.get),
+                (f"above([b{k}], a{k})", b, a, lambda o: yes(o > 0))):  # moves b
+            body += f"    io.print({src})\n"
+            out.append(show(t[4](x, y)))
+    src = ("use std.io\nstruct G<T> {\n    v: T\n    n: i64\n}\nimpl<T: Eq> Eq for G<T> {}\nimpl<T: Ord> Ord for G<T> {}\n" + "".join(decls) +
+           "fn none<T>() -> Option<T> = None\nfn ok<T, E>(x: own T) -> Result<T, E> = Ok(x)\nfn err<T, E>(x: own E) -> Result<T, E> = Err(x)\n"
+           "fn name(o: Ordering) -> str = match o { Less => \"Less\", Equal => \"Equal\", Greater => \"Greater\" }\n"
+           "fn order<T: Ord>(a: T, b: T) -> Ordering = a.cmp(b)\n"
+           "fn above<T: Ord, const N: usize>(xs: [T; N], x: T) -> bool {\n    for i in 0..xs.len { if xs[i] > x { return true } }\n    false\n}\n"
+           f"fn main() {{\n{body}}}\n")
+    return src, "\n".join(out)
+
+
 def print_program(r):
     """Prints on the way through calls, operands, short circuits, branches,
     loops, `match` and closures, sometimes ended by a trap. Returns the program
@@ -1271,6 +1421,7 @@ def main():
     ap.add_argument("--depth", type=int, default=0)
     ap.add_argument("--branches", type=int, default=0)
     ap.add_argument("--equality", type=int, default=0)
+    ap.add_argument("--ordering", type=int, default=0)
     ap.add_argument("--prints", type=int, default=0)
     ap.add_argument("--conversions", type=int, default=0)
     ap.add_argument("--calls", type=int, default=0)
@@ -1350,6 +1501,12 @@ def main():
         open(p, "w", encoding="utf-8").write(src)
         st, d = run.compare(p, want)
         tally("equality", st, d, f"eq{k}", src)
+    for k in range(a.ordering):
+        src, want = ord_program(r)
+        p = os.path.join(work, f"ord{k}.peg")
+        open(p, "w", encoding="utf-8").write(src)
+        st, d = run.compare(p, want)
+        tally("ordering", st, d, f"ord{k}", src)
     for k in range(a.prints):
         src, want = print_program(r)
         p = os.path.join(work, f"print{k}.peg")

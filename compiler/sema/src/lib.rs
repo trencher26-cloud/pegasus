@@ -199,7 +199,7 @@ fn run(s: &mut items::Sema) {
     }
     s.check_recursive_adts();
     s.check_impls();
-    s.check_eq_impls();
+    s.check_comparison_impls();
     typeck::check_bodies(s);
     // Ownership checking runs only on well-typed code.
     if !s.diags.has_errors() {

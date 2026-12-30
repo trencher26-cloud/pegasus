@@ -1,0 +1,33 @@
+// An impl of a trait needs an impl of each of its supertraits, under
+// conditions that hold wherever the impl itself applies.
+trait A {
+    fn a(self) -> i32
+}
+trait B: A {
+    fn b(self) -> i32 = self.a()
+}
+trait C: B {}
+
+struct S {}
+impl B for S {} // error: T068
+struct T1 {}
+impl A for T1 {
+    fn a(self) -> i32 = 1
+}
+impl B for T1 {}
+impl C for T1 {}
+
+struct W<T> {
+    v: T
+}
+impl<T: Eq> A for W<T> {
+    fn a(self) -> i32 = 2
+}
+impl<T> B for W<T> {} // error: T068
+struct V<T> {
+    v: T
+}
+impl<T: Eq> A for V<T> {
+    fn a(self) -> i32 = 2
+}
+impl<T: Ord> B for V<T> {}

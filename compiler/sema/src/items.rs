@@ -140,6 +140,10 @@ pub struct Sema<'a> {
     /// `core.Eq` and its method `eq`.
     pub eq_trait: DefId,
     pub eq_method: DefId,
+    /// `core.Ord`, its method `cmp`, and the result type `Ordering`.
+    pub ord_trait: DefId,
+    pub ord_method: DefId,
+    pub ordering: DefId,
 }
 
 impl<'a> Sema<'a> {
@@ -149,6 +153,9 @@ impl<'a> Sema<'a> {
         let result = find(&t, "Result");
         let eq_trait = find(&t, "Eq");
         let eq_method = t.members[&eq_trait][0];
+        let ord_trait = find(&t, "Ord");
+        let ord_method = t.members[&ord_trait][0];
+        let ordering = find(&t, "Ordering");
         let io = t.mods[&t.std_root].types["io"].def;
         let print = t.mods[&io].values["print"].def;
         Sema {
@@ -171,6 +178,9 @@ impl<'a> Sema<'a> {
             print,
             eq_trait,
             eq_method,
+            ord_trait,
+            ord_method,
+            ordering,
         }
     }
 
@@ -1346,53 +1356,85 @@ impl<'a> Sema<'a> {
         }
     }
 
-    /// `impl Eq` is for structs and enums, and without an `eq` of its own it
-    /// needs `Eq` for everything the type contains.
-    pub fn check_eq_impls(&mut self) {
-        for imp in self
-            .trait_impls
-            .get(&self.eq_trait)
-            .cloned()
-            .unwrap_or_default()
-        {
-            let st = self.impls[&imp].self_ty.clone();
-            let (file, span) = (self.def(imp).file, self.def(imp).span);
-            let Ty::Adt(d, args) = st else {
-                if !st.has_error() {
-                    let t = self.ty_str(&st);
-                    let why = match st {
-                        Ty::Param(_) => "every type",
-                        _ => "a type whose equality is built in or does not exist",
-                    };
+    /// `impl Eq` and `impl Ord` are for structs and enums, and without a method
+    /// of their own they need the trait for everything the type contains.
+    pub fn check_comparison_impls(&mut self) {
+        for (tr, verb) in [(self.eq_trait, "compares"), (self.ord_trait, "orders by")] {
+            for imp in self.trait_impls.get(&tr).cloned().unwrap_or_default() {
+                self.check_comparison_impl(tr, verb, imp);
+            }
+        }
+    }
+
+    /// Does this impl of `Eq` or `Ord` supply the method?
+    fn supplies_method(&self, imp: DefId) -> bool {
+        let own = self.t.members.get(&imp);
+        own.is_some_and(|m| m.iter().any(|&m| self.def(m).kind == DefKind::Fn))
+    }
+
+    fn check_comparison_impl(&mut self, tr: DefId, verb: &str, imp: DefId) {
+        let st = self.impls[&imp].self_ty.clone();
+        let (file, span) = (self.def(imp).file, self.def(imp).span);
+        let (name, method) = if tr == self.eq_trait {
+            ("Eq", "eq")
+        } else {
+            ("Ord", "cmp")
+        };
+        let Ty::Adt(d, args) = st else {
+            if !st.has_error() {
+                let t = self.ty_str(&st);
+                let why = match st {
+                    Ty::Param(_) => "every type",
+                    _ => "a type for which the language decides this",
+                };
+                self.err(
+                    "T066",
+                    file,
+                    span,
+                    format!("`impl {name}` is for structs and enums; `{t}` is {why}"),
+                );
+            }
+            return;
+        };
+        if self.supplies_method(imp) {
+            return;
+        }
+        let n = self.def(d).name.clone();
+        // Structural order next to custom equality: values could be equal and
+        // still differ in order.
+        if tr == self.ord_trait {
+            for e in self
+                .trait_impls
+                .get(&self.eq_trait)
+                .cloned()
+                .unwrap_or_default()
+            {
+                if self.supplies_method(e) && self.overlap(e, imp) {
                     self.err(
-                        "T066",
+                        "T067",
                         file,
                         span,
-                        format!("`impl Eq` is for structs and enums; `{t}` is {why}"),
+                        format!("`{n}` has an `eq` of its own, so `impl Ord for {n}` needs a `cmp` that agrees with it; an empty impl orders by every field"),
                     );
+                    return;
                 }
-                continue;
-            };
-            let own = self.t.members.get(&imp).cloned().unwrap_or_default();
-            if own.iter().any(|&m| self.def(m).name == "eq") {
+            }
+        }
+        let g = self.generics_of(imp);
+        let bounds = crate::typeck::close_bounds(self, g.bounds.clone());
+        for (what, t) in self.parts(d, &args) {
+            if t.has_error() {
                 continue;
             }
-            let g = self.generics_of(imp);
-            let bounds = crate::typeck::close_bounds(self, g.bounds.clone());
-            for (what, t) in self.parts(d, &args) {
-                if t.has_error() {
-                    continue;
-                }
-                if let Some(gap) = self.eq_gap(&bounds, &t) {
-                    let (a, n) = (self.ty_str(&t), self.def(d).name.clone());
-                    let why = self.eq_advice(&gap);
-                    self.err(
-                        "T066",
-                        file,
-                        span,
-                        format!("`impl Eq for {n}` without an `eq` compares every field, but {what} has type `{a}`: {why}"),
-                    );
-                }
+            if let Some(gap) = self.comparison_gap(tr, &bounds, &t) {
+                let a = self.ty_str(&t);
+                let why = self.comparison_advice(tr, &gap);
+                self.err(
+                    "T066",
+                    file,
+                    span,
+                    format!("`impl {name} for {n}` without a `{method}` {verb} every field, but {what} has type `{a}`: {why}"),
+                );
             }
         }
     }
@@ -1428,9 +1470,10 @@ impl<'a> Sema<'a> {
         out
     }
 
-    /// The innermost part of `t` that keeps it from being compared, if any.
-    pub fn eq_gap(&mut self, bounds: &[Bound], t: &Ty) -> Option<Ty> {
-        if self.implements(bounds, t, self.eq_trait, &[], 0) {
+    /// The innermost part of `t` that keeps it from implementing `tr` (`Eq` or
+    /// `Ord`), if any.
+    pub fn comparison_gap(&mut self, tr: DefId, bounds: &[Bound], t: &Ty) -> Option<Ty> {
+        if self.implements(bounds, t, tr, &[], 0) {
             return None;
         }
         let inside = match t {
@@ -1438,7 +1481,7 @@ impl<'a> Sema<'a> {
             Ty::Array(e, _) => vec![(**e).clone()],
             // An impl for this struct or enum exists: its arguments are at fault.
             Ty::Adt(d, args) => {
-                let imps = self.trait_impls.get(&self.eq_trait).cloned();
+                let imps = self.trait_impls.get(&tr).cloned();
                 let some = imps
                     .unwrap_or_default()
                     .iter()
@@ -1455,22 +1498,66 @@ impl<'a> Sema<'a> {
             if matches!(x, Ty::Const(_)) {
                 continue;
             }
-            if let Some(g) = self.eq_gap(bounds, &x) {
+            if let Some(g) = self.comparison_gap(tr, bounds, &x) {
                 return Some(g);
             }
         }
         Some(t.clone())
     }
 
-    /// What to do about a type without `Eq`.
-    pub fn eq_advice(&self, t: &Ty) -> String {
+    /// What to do about a type without `Eq` or `Ord`.
+    pub fn comparison_advice(&self, tr: DefId, t: &Ty) -> String {
         let n = self.ty_str(t);
+        let ord = tr == self.ord_trait;
+        let (name, does) = if ord {
+            ("Ord", "order by")
+        } else {
+            ("Eq", "compare")
+        };
         match t {
             Ty::Adt(..) => format!(
-                "`{n}` does not implement `Eq` (add `impl Eq for {n} {{}}` to compare its fields)"
+                "`{n}` does not implement `{name}` (add `impl {name} for {n} {{}}` to {does} its fields)"
             ),
-            Ty::Param(_) => format!("`{n}` needs the bound `{n}: Eq`"),
+            Ty::Param(_) => format!("`{n}` needs the bound `{n}: {name}`"),
+            Ty::Float(_) if ord => format!(
+                "`{n}` has no total order, because of NaN (`<` works on `{n}` itself; a type that contains one needs its own `cmp`)"
+            ),
+            Ty::Bool if ord => "`bool` has no order".into(),
+            _ if ord => format!("values of type `{n}` have no order"),
             _ => format!("values of type `{n}` cannot be compared"),
+        }
+    }
+
+    /// `trait B: A`: a type that implements `B` must implement `A`.
+    fn check_supertraits(&mut self) {
+        for (td, imps) in self.trait_impls.clone() {
+            let tg = self.generics_of(td);
+            let me = Ty::Param(tg.params[0]);
+            let supers: Vec<Bound> = tg.bounds.iter().filter(|b| b.ty == me).cloned().collect();
+            for imp in imps {
+                let id = self.impls[&imp].clone();
+                let mut args = vec![id.self_ty.clone()];
+                args.extend(id.trait_ref.as_ref().unwrap().1.iter().cloned());
+                if args.iter().any(|a| a.has_error()) {
+                    continue;
+                }
+                let g = self.generics_of(imp);
+                let bounds = crate::typeck::close_bounds(self, g.bounds.clone());
+                for b in &supers {
+                    let ba: Vec<Ty> = b.args.iter().map(|t| t.subst(&tg.params, &args)).collect();
+                    if !self.implements(&bounds, &id.self_ty, b.trait_, &ba, 0) {
+                        let (file, span) = (self.def(imp).file, self.def(imp).span);
+                        let t = self.ty_str(&id.self_ty);
+                        let (n, sup) = (self.def(td).name.clone(), self.def(b.trait_).name.clone());
+                        self.err(
+                            "T068",
+                            file,
+                            span,
+                            format!("`{n}` requires `{sup}`, which `{t}` does not implement"),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1499,6 +1586,7 @@ impl<'a> Sema<'a> {
                 }
             }
         }
+        self.check_supertraits();
         for (td, imps) in self.trait_impls.clone() {
             for i in 0..imps.len() {
                 for j in 0..i {
@@ -1809,6 +1897,21 @@ impl<'a> Sema<'a> {
                 | Ty::Str
                 | Ty::Never
                 | Ty::Error => return true,
+                Ty::Tuple(v) => {
+                    return v
+                        .iter()
+                        .all(|x| self.implements(bounds, x, tr, args, depth + 1))
+                }
+                Ty::Array(e, _) => return self.implements(bounds, e, tr, args, depth + 1),
+                Ty::Adt(..) => {}
+                _ => return false,
+            }
+        }
+        // `Ord` likewise, but only for types with a total order: not for floats
+        // (NaN) and `bool` (spec/semantics.md §4.10).
+        if tr == self.ord_trait {
+            match ty {
+                Ty::Int(_) | Ty::Char | Ty::Str | Ty::Never | Ty::Error => return true,
                 Ty::Tuple(v) => {
                     return v
                         .iter()

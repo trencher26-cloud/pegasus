@@ -272,6 +272,21 @@ impl<'s, 'a> Cx<'s, 'a> {
                 }
             }
         }
+        // `eq` and `cmp` of the types that have them built in, which no impl
+        // says: `self.id.cmp(other.id)`.
+        if found.is_empty() && !matches!(recv, Ty::Adt(..) | Ty::Infer(_)) {
+            let (eq, ord) = (self.s.eq_method, self.s.ord_method);
+            // An integer literal in it counts as its default type here.
+            let known = self.tab.finish(&recv, &mut false);
+            for (tr, m) in [(self.s.eq_trait, eq), (self.s.ord_trait, ord)] {
+                if self.s.def(m).name == name {
+                    let bounds = self.bounds.clone();
+                    if self.s.implements(&bounds, &known, tr, &[], 0) {
+                        found.push((m, vec![recv.clone()]));
+                    }
+                }
+            }
+        }
         self.pick(found, name, span)
     }
 

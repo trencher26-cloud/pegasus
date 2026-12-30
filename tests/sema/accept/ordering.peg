@@ -1,0 +1,53 @@
+// `Ord` through generics, conditional impls and a program's own names.
+struct Id {
+    n: u32
+}
+impl Eq for Id {}
+impl Ord for Id {}
+
+// Only the parts that take part in the order need one.
+struct Tagged<T> {
+    value: T
+    weight: f64
+}
+impl<T: Eq> Eq for Tagged<T> {
+    fn eq(self, other: Self) -> bool = self.value == other.value
+}
+impl<T: Ord> Ord for Tagged<T> {
+    fn cmp(self, other: Self) -> Ordering = self.value.cmp(other.value)
+}
+
+// `Ord` implies `Eq`.
+fn between<T: Ord>(x: T, low: T, high: T) -> bool = low <= x && x < high && x != high
+
+fn first<T, E>(a: Result<Option<T>, E>, b: Result<Option<T>, E>) -> bool where T: Ord, E: Ord = a < b
+
+// A program's own trait with a `cmp` comes before the built-in method.
+trait Rank {
+    fn cmp(self, other: Self) -> i32
+}
+impl Rank for i32 {
+    fn cmp(self, other: Self) -> i32 = self - other
+}
+
+// A supertrait that is implemented, for a generic type under a condition.
+trait Named {
+    fn name(self) -> str
+}
+trait Titled: Named {
+    fn title(self) -> str = self.name()
+}
+struct W<T> {
+    v: T
+}
+impl<T: Ord> Named for W<T> {
+    fn name(self) -> str = "w"
+}
+impl<T: Ord> Titled for W<T> {}
+
+fn main() -> bool {
+    let a = Tagged { value: Id { n: 1 }, weight: 0.5 }
+    let b = Tagged { value: Id { n: 2 }, weight: 0.0 }
+    let c = first(Ok<Option<Id>, str>(Some(Id { n: 1 })), Err("x"))
+    a < b && c && between(5, 1, 9) && 7i32.cmp(3) == 4 && W { v: 1 }.title() == "w"
+}
