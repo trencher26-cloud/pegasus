@@ -1,0 +1,67 @@
+//@ result: true
+// What the rule of spec/purm.md §3.1 leaves legal; the rejected counterparts
+// are in tests/sema/reject/call_borrows.peg.
+struct R {
+    n: i32
+}
+impl Eq for R {}
+impl Ord for R {}
+impl R {
+    fn plus(self, k: i32) -> i32 = self.n + k
+    fn bump(inout self, k: i32) -> i32 {
+        self.n += k
+        self.n
+    }
+}
+struct V {
+    a: [R; 2]
+    b: R
+    c: R
+}
+fn mk(n: i32) -> V = V { a: [R { n }, R { n }], b: R { n }, c: R { n } }
+fn at(v: V, i: usize) -> in R = v.a[i]
+fn pick(p: V, q: V, c: bool) -> in R = if c { p.b } else { q.b }
+fn two(r: R, k: i32) -> i32 = r.n * 100 + k
+fn eat(v: own V) -> i32 = 3
+fn eatr(r: own R) -> i32 = 4
+fn set(v: inout V) -> i32 {
+    v = mk(7)
+    1
+}
+
+fn abandoned(v: inout V) -> i32 {
+    defer { v = mk(9) }
+    // `return` gives the call up, so the `defer` may write `v`.
+    two(v.b, { if v.b.n == 3 { return 77 }
+        1 })
+}
+
+fn loops(v: inout V) -> i32 {
+    var total = 0
+    for i in 0..3 {
+        defer { v.b = R { n: i } }
+        total += two(v.b, { if i == 1 { continue }
+            i })
+        if i == 5 { break }
+    }
+    total
+}
+
+fn main() -> bool {
+    var v = mk(1)
+    // Places that do not overlap.
+    let a = two(v.a[0], eatr(v.b)) == 104
+    v.b = R { n: 1 }
+    let b = two(v.a[0], { v.b = R { n: 2 }
+        2 }) == 102
+    // Any number of shared borrows.
+    let c = v.b == v.b && two(v.b, two(v.b, v.b.n)) == 402
+    var p = mk(1)
+    let q = mk(2)
+    var s = mk(3)
+    let d = two(pick(p, q, false), set(&s)) == 201
+    // The reservation ends with the call.
+    let e = two(at(v, 0), 1) + set(&v) == 102
+    let f = abandoned(&v) + loops(&v)
+    a && b && c && d && e && f == 1703
+}

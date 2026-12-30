@@ -101,6 +101,13 @@ fn largest<T: Ord + Copy, const N: usize>(xs: [T; N]) -> T {
 
 fn none<T>() -> Option<T> = None
 
+struct Rank {
+    n: i32
+}
+impl Copy for Rank {}
+impl Eq for Rank {}
+impl Ord for Rank {}
+
 fn main() -> [bool; 4] {
     // Fields in declaration order; the first that differs decides.
     io.print(version(1, 9, "z") < version(2, 0, "a")) // true
@@ -138,11 +145,11 @@ fn main() -> [bool; 4] {
     // Generic code that needs only `T: Ord`.
     io.print(largest([3, 9, 2])) // 9
     io.print(largest(["b", "é", "c"])) // é
-    // The left operand is the value it had when it was evaluated.
-    var v = version(1, 0, "")
+    // A Copy left operand is the value it had when it was evaluated.
+    var v = Rank { n: 1 }
     io.print(v < {
-        v = version(9, 0, "")
-        version(2, 0, "")
+        v = Rank { n: 9 }
+        Rank { n: 2 }
     }) // true
     // Floats compare directly, and nothing is ordered with NaN.
     let nan = 0.0 / 0.0

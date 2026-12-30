@@ -10,7 +10,7 @@ paths (tests/native, tests/run) are used. In particular: a tests/run
 program the interpreter suddenly rejects must fail native_differential, so
 coverage cannot shrink while CTest stays green.
 """
-import contextlib, io, os, subprocess, sys, tempfile
+import argparse, contextlib, io, os, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import native_diff  # noqa: E402
@@ -122,6 +122,34 @@ results = [
     scenario("mutated program rejected by the interpreter after `pegasus check`",
              lambda k, a: cp(1, err="error: simulated interpreter failure") if k == "run" and "mut0" in a[-1] else None,
              expect_text="[mutated]"),
+]
+
+
+def refusal(name, answers, expect):
+    """Runner.refuses for a program predicted to be refused for `x`, with the
+    given (exit code, stderr) of the interpreter, the direct and the MLIR build."""
+    a = argparse.Namespace(pegasus="pegasus", native="n", runtime="rt", clang="clang", mlir="m", keep=None)
+    runner, it = native_diff.Runner(a), iter(answers)
+    subprocess.run = lambda args, **kw: subprocess.CompletedProcess(args, *(lambda c, e: (c, "", e))(*next(it)))
+    try:
+        st, _ = runner.refuses("p.peg", {"x"})
+    finally:
+        subprocess.run = REAL_RUN
+    print(("ok   " if st == expect else "FAIL ") + f"{name}: {st}")
+    return st == expect
+
+
+NO = (1, "p.peg:1:1: error[O014]: cannot assign to `x` here: an earlier operand borrows `x` until its call returns")
+Y = (1, NO[1].replace("to `x`", "to `y`"))
+OTHER = (1, NO[1] + "\np.peg:2:1: error[T001]: mismatched types")
+results += [
+    refusal("a predicted refusal on every path", [NO, NO, NO], "refused"),
+    refusal("the interpreter accepts it", [(0, ""), NO, NO], "MISMATCH"),
+    refusal("one backend accepts it", [NO, NO, (0, "")], "MISMATCH"),
+    refusal("refused for another place", [Y, Y, Y], "MISMATCH"),
+    refusal("refused for another reason too", [OTHER, OTHER, OTHER], "MISMATCH"),
+    refusal("the paths give different errors", [NO, OTHER, NO], "MISMATCH"),
+    refusal("the interpreter traps instead", [(101, "trap: x"), NO, NO], "MISMATCH"),
 ]
 print(f"native_diff self-test: {results.count(False)} failures of {len(results)} scenarios")
 sys.exit(0 if all(results) else 1)

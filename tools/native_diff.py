@@ -15,13 +15,18 @@ on which programs are outside the native subset. Sources of programs:
            space as tools/int_oracle.py), one program per operation
   random   generated programs with functions, `inout` parameters, borrowed
            returns, structs, arrays, loops, branches and mixed overflow modes
+  calls, borrows
+           calls whose operands move, write or borrow what earlier operands
+           named. The generator decides by the rule of spec/purm.md (§3.1)
+           whether the program is legal, and its output if so; if not, every
+           path must refuse it for the places the generator expects
   mutated  (--mutated FILE) NUL-separated sources, e.g. a fuzzing corpus:
            whatever the frontend accepts and the backend supports must match
 
 Usage: tools/native_diff.py <pegasus> <pegasus-native> <runtime> [--mlir PEGASUS_MLIR]
-       [--intops N] [--floats N] [--strs N] [--places N] [--div128 N] [--depth N] [--large N] [--random N] [--seed S] [--mutated FILE] [--clang CLANG] [--keep DIR]
+       [--intops N] [--floats N] [--strs N] [--places N] [--div128 N] [--depth N] [--calls N] [--borrows N] [--large N] [--random N] [--seed S] [--mutated FILE] [--clang CLANG] [--keep DIR]
 """
-import argparse, glob, math, os, random, subprocess, sys, tempfile
+import argparse, glob, math, os, random, re, subprocess, sys, tempfile
 from decimal import Decimal
 from fractions import Fraction
 
@@ -39,6 +44,9 @@ NO_MAIN = "has no `fn main()`"
 #   floats, strs, places, large, div128, depth: generated within the subset, must match.
 #   random:  generated within the subset; the interpreter's step limit may
 #            stop one (not language semantics, spec/native.md §5).
+#   calls, borrows: must match, or be `refused` where the generator predicts it:
+#            for the predicted places and with the same errors on every path. An
+#            unexpected rejection is `rejected`, which fails.
 #   mutated: programs `pegasus check` accepted may also be outside the
 #            subset or have no main; any other interpreter rejection, and
 #            any timeout, fails.
@@ -59,7 +67,8 @@ ALLOWED = {
     "ordering": {"match"},
     "prints": {"match"},
     "conversions": {"match"},
-    "calls": {"match"},
+    "calls": {"match", "refused"},
+    "borrows": {"match", "refused"},
     "large": {"match"},
     "mutated": {"match", "unsupported", "step-limit", "no-main"},
 }
@@ -79,6 +88,27 @@ class Runner:
         self.dir = a.keep or tempfile.mkdtemp(prefix="pg-native-")
         os.makedirs(self.dir, exist_ok=True)
         self.n = 0
+
+    def refuses(self, path, places):
+        """The program must be refused with O014 for exactly `places`, by the
+        interpreter and by both builds, with the same errors. Returns
+        ('refused', '') or ('MISMATCH', detail)."""
+        self.n += 1
+        exe = os.path.join(self.dir, f"prog{self.n}.refused")
+        cmds = [["run", path]] + [["build", f"--backend={be}", path, exe] for be in self.backends]
+        seen = []
+        for c in cmds:
+            x = subprocess.run([self.a.pegasus, *c], capture_output=True, encoding="utf-8", timeout=120, env=self.env)
+            errors = [l for l in x.stderr.splitlines() if "error[" in l]
+            if x.returncode != 1 or os.path.exists(exe):
+                return "MISMATCH", f"{' '.join(c[:2])}: expected O014 for {sorted(places)}, but exit {x.returncode} {x.stdout[:100]!r} {x.stderr[:300]}"
+            seen.append(errors)
+        named = {m.group(1) for l in seen[0] for m in [re.search(r"error\[O014\]: cannot .*? `(.*?)` here", l)] if m}
+        if any("error[O014]" not in l for l in seen[0]) or named != set(places):
+            return "MISMATCH", f"expected O014 for {sorted(places)}, got: " + "\n".join(seen[0])
+        if any(e != seen[0] for e in seen):
+            return "MISMATCH", f"the paths refuse it differently: {seen}"
+        return "refused", ""
 
     def compare(self, path, want=None):
         """`want` is the output the interpreter must give, if known. Returns (status, detail): 'match', 'unsupported' (both backends refuse it), 'step-limit'
@@ -1262,13 +1292,23 @@ def branch_program(r):
 
 
 def call_program(r):
-    """Calls whose later arguments write what earlier ones name. Returns the
-    program and its answer, worked out here from the rule of spec/pir.md
-    (§2.1), so that a mistake of the frontend, which the interpreter and both
-    backends would share, shows as well: arguments are evaluated left to
-    right; an `in` argument that is a place, or a borrowed result, is chosen
-    then and read when the call starts; any other argument, and every argument
-    of a call through a function value, is read as it is evaluated."""
+    """Calls with Copy arguments, whose later arguments write variables, often
+    those that earlier ones name. Returns the program, its answer, and the
+    places for which it must be refused, all worked out here from the rule of
+    spec/purm.md (§3.1), so that a mistake of the frontend, which the
+    interpreter and both backends would share, shows as well: arguments are
+    evaluated left to right, and an argument that is a place, or a borrowed
+    result, reserves it until the call returns."""
+    lent = []      # the places reserved by the operands evaluated so far
+    refused = set()
+
+    def lend(l):
+        lent.append(l.replace("[i]", "[..]"))
+
+    def write(l):
+        l = l.replace("[i]", "[..]")
+        if any(l == x or l.startswith((x + ".", x + "[")) or x.startswith((l + ".", l + "[")) for x in lent):
+            refused.add(l)
     M = 1 << 64
     st = {"x": 0, "y": 0, "i": 0, "p": [0, 0], "a": [0, 0, 0], "s": [0, 0, 0], "e": 0, "t": ""}
     text = ["ab", "cde", "", "fghi"]
@@ -1298,21 +1338,28 @@ def call_program(r):
             c, v = r.randrange(8), n()
             if c < 2:
                 k = "xy"[c]
+                write(k)
                 out.append(f"{k} = {v}"), acts.append(lambda k=k, v=v: st.__setitem__(k, v))
             elif c == 2:
                 j = r.randrange(2)
+                write(f"p.{j}")
                 out.append(f"p.{j} = {v}"), acts.append(lambda j=j, v=v: st["p"].__setitem__(j, v))
             elif c == 3:
                 j = r.randrange(3)
+                write(f"s.{'uvw'[j]}")
                 out.append(f"s.{'uvw'[j]} = {v}"), acts.append(lambda j=j, v=v: st["s"].__setitem__(j, v))
             elif c == 4:
+                write("a[i]")
                 out.append(f"a[i] = {v}"), acts.append(lambda v=v: st["a"].__setitem__(st["i"], v))
             elif c == 5:
+                write("i")
                 out.append(f"i = {v % 3}"), acts.append(lambda v=v: st.__setitem__("i", v % 3))
             elif c == 6:
+                write("e")
                 out.append(f"e = Option.Some({v})"), acts.append(lambda v=v: st.__setitem__("e", v))
             else:
                 w = r.choice(text)
+                write("t")
                 out.append(f't = "{w}"'), acts.append(lambda w=w: st.__setitem__("t", w))
         return out, acts
 
@@ -1321,12 +1368,15 @@ def call_program(r):
         if ty == "u64":
             c = r.random()
             if c < 0.4:
-                return lval()
+                l, f = lval()
+                lend(l)
+                return l, f
             if c < 0.5:
                 (l, f), v = lval(), n()
                 return f"{l} +% {v}", lambda: (lambda x: lambda: x)((f()() + v) % M)
             if c < 0.6:
                 j = r.randrange(3)
+                lend("a")
                 return f"at(a, {j})", lambda: (lambda: st["a"][j])
             if c < 0.7:
                 v = n()
@@ -1335,11 +1385,13 @@ def call_program(r):
                     st["x"] = (st["x"] + v) % M
                     x = st["x"]
                     return lambda: x
+                write("x")
                 return f"bump(&x, {v})", bump
             if c < 0.8 and d < 2:
                 return call(d + 1)
             out, acts = writes()
             l, f = lval()
+            lend(l)
 
             def block():
                 for a in acts:
@@ -1347,6 +1399,7 @@ def call_program(r):
                 x = f()()
                 return lambda: x
             return "{ " + "\n        ".join(out) + f"\n        {l} }}", block
+        lend({"pair": "p", "opt": "e", "str": "t", "S": "s", "arr": "a"}[ty])
         if ty == "pair":
             return "p", lambda: (lambda: list(st["p"]))
         if ty == "opt":
@@ -1368,7 +1421,11 @@ def call_program(r):
     def call(d):
         name = r.choice(list(FS))
         tys, body = FS[name]
+        depth = len(lent)
+        if name == "s.m":
+            lend("s")
         args = [arg(t, d) for t in tys]
+        del lent[depth:]
 
         def ev():
             got = [lambda: list(st["s"])] if name == "s.m" else []
@@ -1389,8 +1446,16 @@ def call_program(r):
             f"    var e: Option<u64> = Option.Some({st['e']})\n    var t = \"{st['t']}\"\n    let h = f3\n    var acc: u64 = 0\n")
     body = ""
     acc = 0
-    for _ in range(r.randint(4, 8)):
-        src, ev = call(0)
+    legal = r.random() < 0.7
+    for _ in range(r.randint(4, 8) if legal else r.randint(1, 3)):
+        while True:
+            src, ev = call(0)
+            if legal != bool(refused) or (body and not legal):
+                break
+            refused.clear()
+        if refused:
+            body += f"    let r{len(body)} = {src}\n"
+            continue
         acc = (acc * 1000003 + ev()()) % M
         body += f"    let r{len(body)} = {src}\n    acc = acc *% 1000003 +% r{len(body)}\n"
     src = ("struct S {\n    u: u64\n    v: u64\n    w: u64\n}\nimpl Copy for S {}\nimpl S {\n"
@@ -1404,7 +1469,248 @@ def call_program(r):
            "fn at(a: [u64; 3], j: usize) -> in u64 = a[j]\n"
            "fn bump(x: inout u64, by: u64) -> u64 {\n    x = x +% by\n    x\n}\n"
            f"fn main() -> u64 {{\n{init}{body}    acc\n}}\n")
-    return src, str(acc)
+    return src, str(acc), refused
+
+
+def borrow_program(r):
+    """Operands of every kind over values that are not Copy: places at any
+    depth, borrowed results, blocks, `if`, `match` guards, comparisons, method
+    receivers and closures, with moves, assignments and `&` inside. Returns the
+    program, its answer, and the places for which it must be refused; the model
+    of spec/purm.md (§3.1) is here, next to each form."""
+    M = 1 << 64
+    lent, refused = [], set()   # lent: paths, as tuples of steps; "[]" is any index
+    st = {}
+
+    def name(p):
+        return p[0] + "".join("[..]" if x == "[]" else f".{x}" for x in p[1:])
+
+    def lend(p):
+        lent.append(p)
+
+    def change(p):
+        if any(p[:len(q)] == q[:len(p)] for q in lent):
+            refused.add(name(p))
+
+    # A place is (source, path, key), where key finds the value in `st`.
+    def get(k):
+        v = st
+        for x in k:
+            v = v[x]
+        return v
+
+    def put(k, v):
+        d = st
+        for x in k[:-1]:
+            d = d[x]
+        d[k[-1]] = v
+
+    def place_r():
+        v = r.choice("vw")
+        c = r.randrange(4)
+        if c < 2:
+            f = "ab"[c]
+            return f"{v}.p.{f}", (v, "p", f), (v, "p", f)
+        if c == 2:
+            i = r.randrange(2)
+            return f"{v}.q[{i}]", (v, "q", "[]"), (v, "q", i)
+        return f"{v}.r", (v, "r"), (v, "r")
+
+    def place_int():
+        c = r.randrange(4)
+        if c < 2:
+            return "xy"[c], ("xy"[c],), ("xy"[c],)
+        s, p, k = place_r()
+        return s + ".n", p + ("n",), k + ("n",)
+
+    n = lambda: r.randint(0, 9)
+    fresh_r = lambda: (lambda k: (f"R {{ n: {k} }}", lambda: {"n": k}))(n())
+
+    def fresh_p():
+        (a, f), (b, g) = fresh_r(), fresh_r()
+        return f"P {{ a: {a}, b: {b} }}", lambda: {"a": f(), "b": g()}
+
+    def fresh_v():
+        k = n()
+        return f"mk({k})", lambda: {"p": {"a": {"n": k}, "b": {"n": k + 1}}, "q": [{"n": k + 2}, {"n": k + 3}], "r": {"n": k + 4}}
+
+    def stmt(d):
+        """One statement that changes something: (source, action)."""
+        c = r.randrange(7)
+        if c == 0:
+            s, p, k = place_int()
+            e, f = num(d + 1)
+            change(p)
+            return f"{s} = {e}", lambda: put(k, f())
+        if c == 1:
+            s, p, k = place_r()
+            e, f = fresh_r()
+            change(p)
+            return f"{s} = {e}", lambda: put(k, f())
+        if c == 2:
+            v = r.choice("vw")
+            whole = r.random() < 0.5
+            e, f = fresh_v() if whole else fresh_p()
+            p = (v,) if whole else (v, "p")
+            change(p)
+            return f"{'.'.join(p)} = {e}", lambda: put(p, f())
+        if c == 3:
+            v, k = r.choice("vw"), n()
+            change((v,))
+            return f"set(&{v}, {k})", lambda: put((v,), fresh(k))
+        if c == 4:
+            s, p, k = place_r()
+            m = n()
+            change(p)
+            return f"{s}.bump({m})", lambda: put(k + ("n",), (get(k)["n"] + m) % M)
+        if c == 5:   # a move, and a new value in its place
+            while True:
+                s, p, k = place_r()
+                if "[]" not in p:
+                    break
+            e, f = fresh_r()
+            change(p)
+            return f"eat({s})\n        {s} = {e}", lambda: put(k, f())
+        change(("k",))
+        return "k = (a, b) => a *% 5 +% b", lambda: put(("k",), 5)
+
+    def fresh(k):
+        return {"p": {"a": {"n": k}, "b": {"n": k + 1}}, "q": [{"n": k + 2}, {"n": k + 3}], "r": {"n": k + 4}}
+
+    def block(d, tail):
+        """`{ statements; tail }`; the tail decides what the block lends."""
+        ss = [stmt(d) for _ in range(r.randint(1, 2))]
+        t, f = tail()
+
+        def ev():
+            for _, a in ss:
+                a()
+            return f()
+        return "{ " + "\n        ".join(s for s, _ in ss) + f"\n        {t} }}", ev
+
+    def operand_r(d):
+        """An `in` operand of type R. What it lends stays until the caller drops it."""
+        c = r.randrange(8)
+        if c < 3:
+            s, p, k = place_r()
+            lend(p)
+            return s, lambda: get(k)
+        if c == 3:
+            v, i = r.choice("vw"), r.randrange(2)
+            lend((v,))
+            return f"at({v}, {i})", lambda: get((v, "q", i))
+        if c == 4:   # tied to both, whichever it returns
+            m = n()
+            lend(("v",)), lend(("w",))
+            return f"pick(v, w, {m})", lambda: get(("v" if m % 2 == 0 else "w", "r"))
+        if c == 5:
+            (s, p, k), (t, q, j) = place_r(), place_r()
+            m = n()
+            lend(p), lend(q)
+            return f"if y > {m} {{ {s} }} else {{ {t} }}", (lambda y: lambda: get(k if y() > m else j))(lambda: get(("y",)))
+        if c == 6 and d < 3:
+            return block(d + 1, lambda: operand_r(3))
+        return fresh_r()
+
+    def operand_n(d):
+        """An `in` operand of type u64: a place is reserved, though it is Copy."""
+        c = r.randrange(6)
+        if c < 2:
+            s, p, k = place_int()
+            lend(p)
+            return s, lambda: get(k)
+        if c == 2 and d < 3:
+            return block(d + 1, lambda: operand_n(3))
+        return num(d)
+
+    def scoped(f):
+        """The operands of one call: what they lend ends with it."""
+        depth = len(lent)
+        x = f()
+        del lent[depth:]
+        return x
+
+    def num(d):
+        """An owned u64: it lends nothing."""
+        c = r.randrange(9) if d < 3 else 0
+        if c < 2:
+            if r.random() < 0.5:
+                k = n()
+                return str(k), lambda: k
+            s, _, k = place_int()
+            return f"({s} +% 1)", lambda: (get(k) + 1) % M
+
+        def two():
+            (a, f), (b, g) = operand_r(d + 1), operand_n(d + 1)
+            return f"two({a}, {b})", lambda: (lambda x, y: (x["n"] * 101 + y) % M)(f(), g())
+
+        def three():
+            (a, f), (b, g), (e, h) = operand_n(d + 1), operand_r(d + 1), operand_n(d + 1)
+            return f"three({a}, {b}, {e})", lambda: (lambda x, y, z: (x * 7 + y["n"] * 31 + z) % M)(f(), g(), h())
+
+        def method():
+            s, p, k = place_r()
+            lend(p)
+            b, g = operand_n(d + 1)
+            return f"{s}.plus({b})", lambda: (lambda x, y: (x["n"] * 13 + y) % M)(get(k), g())
+
+        def closure():
+            lend(("k",))
+            (a, f), (b, g) = operand_n(d + 1), operand_n(d + 1)
+            return f"k({a}, {b})", lambda: (lambda m, x, y: (x * m + y) % M)(get(("k",)), f(), g())
+
+        def compare():
+            s, p, k = place_r()
+            lend(p)
+            b, g = operand_r(d + 1)
+            op = r.choice(["==", "<"])
+            return (f"(if ({s} {op} {b}) {{ 1u64 }} else {{ 2u64 }})",
+                    lambda: (lambda x, y: 1 if (x["n"] == y["n"] if op == "==" else x["n"] < y["n"]) else 2)(get(k), g()))
+
+        def guard():
+            s, p, k = place_r()
+            lend(p)
+            a, act = stmt(d + 1)
+
+            def ev():
+                x = get(k)["n"]
+                act()
+                return (x + 3) % M
+            return f"(match {s} {{\n        R {{ n }} if {{ {a}\n        false }} => n,\n        R {{ n }} => n +% 3,\n    }})", ev
+
+        def own():
+            s, _, k = place_int()
+            x, f = block(d + 1, lambda: num(3))
+            return f"owned({s}, {x})", lambda: (lambda a, b: (a * 17 + b) % M)(get(k), f())
+        return scoped([two, three, method, closure, compare, guard, own][c - 2])
+
+    st.update(v=fresh(n()), w=fresh(n()), x=n(), y=n(), k=3)
+    init = (f"    var v = mk({st['v']['p']['a']['n']})\n    var w = mk({st['w']['p']['a']['n']})\n"
+            f"    var x: u64 = {st['x']}\n    var y: u64 = {st['y']}\n    var k: fn(u64, u64) -> u64 = (a, b) => a *% 3 +% b\n    var acc: u64 = 0\n")
+    legal = r.random() < 0.6
+    body, acc = "", 0
+    for i in range(r.randint(4, 8) if legal else r.randint(1, 2)):
+        while True:
+            src, ev = num(0)
+            if legal != bool(refused) or (body and not legal):
+                break
+            refused.clear()
+        body += f"    let r{i}: u64 = {src}\n    acc = acc *% 1000003 +% r{i}\n"
+        if not refused:
+            acc = (acc * 1000003 + ev()) % M
+    end = "v.p.a.n +% v.p.b.n *% 3 +% v.q[0].n *% 5 +% v.q[1].n *% 7 +% v.r.n *% 11 +% w.r.n *% 13 +% x *% 17 +% y *% 19"
+    v = st["v"]
+    acc = (acc + v["p"]["a"]["n"] + v["p"]["b"]["n"] * 3 + v["q"][0]["n"] * 5 + v["q"][1]["n"] * 7 + v["r"]["n"] * 11 +
+           st["w"]["r"]["n"] * 13 + st["x"] * 17 + st["y"] * 19) % M
+    src = ("struct R {\n    n: u64\n}\nimpl Eq for R {}\nimpl Ord for R {}\nimpl R {\n    fn plus(self, k: u64) -> u64 = self.n *% 13 +% k\n"
+           "    fn bump(inout self, k: u64) { self.n = self.n +% k }\n}\n"
+           "struct P {\n    a: R\n    b: R\n}\nstruct V {\n    p: P\n    q: [R; 2]\n    r: R\n}\n"
+           "fn mk(k: u64) -> V = V { p: P { a: R { n: k }, b: R { n: k +% 1 } }, q: [R { n: k +% 2 }, R { n: k +% 3 }], r: R { n: k +% 4 } }\n"
+           "fn at(v: V, i: usize) -> in R = v.q[i]\nfn pick(v: V, w: V, k: u64) -> in R = if k % 2 == 0 { v.r } else { w.r }\n"
+           "fn set(v: inout V, k: u64) { v = mk(k) }\nfn eat(r: own R) {}\nfn owned(a: own u64, b: u64) -> u64 = a *% 17 +% b\n"
+           "fn two(r: R, k: u64) -> u64 = r.n *% 101 +% k\nfn three(a: u64, r: R, b: u64) -> u64 = a *% 7 +% r.n *% 31 +% b\n"
+           f"fn main() -> u64 {{\n{init}{body}    acc +% {end}\n}}\n")
+    return src, str(acc), refused
 
 
 def main():
@@ -1425,6 +1731,7 @@ def main():
     ap.add_argument("--prints", type=int, default=0)
     ap.add_argument("--conversions", type=int, default=0)
     ap.add_argument("--calls", type=int, default=0)
+    ap.add_argument("--borrows", type=int, default=0)
     ap.add_argument("--large", type=int, default=0)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--clang", default="clang")
@@ -1520,11 +1827,17 @@ def main():
         st, d = run.compare(p, want)
         tally("conversions", st, d, f"conv{k}", src)
     for k in range(a.calls):
-        src, want = call_program(r)
+        src, want, refused = call_program(r)
         p = os.path.join(work, f"call{k}.peg")
         open(p, "w", encoding="utf-8").write(src)
-        st, d = run.compare(p, want)
+        st, d = run.refuses(p, refused) if refused else run.compare(p, want)
         tally("calls", st, d, f"call{k}", src)
+    for k in range(a.borrows):
+        src, want, refused = borrow_program(r)
+        p = os.path.join(work, f"bor{k}.peg")
+        open(p, "w", encoding="utf-8").write(src)
+        st, d = run.refuses(p, refused) if refused else run.compare(p, want)
+        tally("borrows", st, d, f"bor{k}", src)
     for k in range(a.large):
         src = large_program(r)
         p = os.path.join(work, f"lrg{k}.peg")

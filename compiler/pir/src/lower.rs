@@ -1365,42 +1365,15 @@ impl<'l, 's, 'a> Fx<'l, 's, 'a> {
         let gargs: Vec<Ty> = gargs.iter().map(|t| self.subst_ty(t)).collect();
         let f = self.l.func(d, gargs);
         let modes = self.l.modes.get(&f).cloned().unwrap_or_default();
-        let is_extern = self.l.s.def(d).kind == DefKind::ExternFn;
-        let sig = self.l.s.sig(d);
-        let ins = sig
-            .inputs
-            .iter()
-            .map(|p| !is_extern && p.mode == pegasus_sema::items::Mode::In);
-        let ins: Vec<bool> = ins.collect();
         let mut vs = Vec::new();
-        let mut late = Vec::new();
         for (i, a) in args.iter().enumerate() {
+            // No later argument can write what this one reads (spec/purm.md
+            // §3.1), so passing the value now is the same as a reference.
             vs.push(match modes.get(i).copied().unwrap_or(PMode::Value) {
-                // An `in` argument is the caller's place, whose value the
-                // callee sees as of the call: if a later argument might write
-                // it, take the place now and read it after them all.
-                PMode::Value
-                    if ins.get(i) == Some(&true)
-                        && (Self::is_place(a) || self.is_ref_call(a))
-                        && !args[i + 1..].iter().all(Self::pure) =>
-                {
-                    late.push(i);
-                    self.borrow_arg(a, false)?
-                }
                 PMode::Value => self.expr(a)?,
                 PMode::Shared => self.borrow_arg(a, false)?,
                 PMode::Excl => self.borrow_arg(a, true)?,
             });
-        }
-        for i in late {
-            let t = self.sty(&args[i].ty);
-            vs[i] = self.val(
-                InstKind::LoadRef {
-                    r: vs[i],
-                    path: vec![],
-                },
-                t,
-            );
         }
         let rt = self.l.m.funcs[f as usize].ret.clone();
         let r = self.val(InstKind::Call { f, args: vs }, rt.clone());

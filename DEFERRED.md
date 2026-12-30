@@ -66,6 +66,7 @@ decision by the project owner.
 | PURM-8 | `match`/`if let` on a non-Copy scrutinee whose patterns bind a non-Copy part consumes the whole scrutinee (even on the non-matching path). | [interp], conservative. |
 | PURM-9 | A borrowed result is tied to every borrowed argument (conservative): `fn f(a: R, b: R) -> in R = a` called as `f(x, temp)` cannot be forwarded from another borrowed-return function. Per-parameter inference needs borrow contracts. | Open (PURM phase 2). |
 | PURM-10 | Overlap of a borrowed result with a later write of its source is impossible in v0.1 because non-Copy borrowed results cannot be stored (O002); storing borrows needs region-scoped borrows. | By design for v0.1. |
+| PURM-11 | Two index steps always count as equal (purm.md §3.1), so `f(v[0], { v[1] = r; 1 })` is O014 although the elements differ. Telling constant indexes apart would only accept more programs. | Open, by design for now. |
 
 ## Native backend v0.1 (spec/native.md)
 
