@@ -1,7 +1,7 @@
 //! PURM v0.1 checker (spec/purm.md): moves and use-after-move (flow
 //! sensitive, through branches, loops, early exits, closures and `defer`),
-//! no moves out of borrows, the law of exclusivity at calls, borrowed
-//! returns, `Copy` validity. Consuming uses of non-Copy locals are rewritten
+//! no moves out of borrows, the law of exclusivity at calls, places reserved
+//! by the earlier operands of a call (loans, §3.1), borrowed returns, `Copy` validity. Consuming uses of non-Copy locals are rewritten
 //! to `MoveLocal` so lowering can transfer ownership explicitly.
 
 use crate::defs::{DefId, DefKind};
@@ -142,10 +142,39 @@ fn join(a: State, b: State) -> State {
     }
 }
 
+/// One step from a place to a part of it. Two index steps count as equal,
+/// whatever their values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Field(usize),
+    Index,
+}
+
+/// A place that an operand borrows until its call returns (spec/purm.md §3.1).
+#[derive(Clone, Debug)]
+struct Loan {
+    local: LocalId,
+    path: Vec<Step>,
+    exclusive: bool,
+    name: String,
+    copy: bool,
+}
+
+/// What an expression does with a place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Move,
+    Assign,
+    BorrowExclusively,
+}
+
 struct LoopSt {
     breaks: State,
     conts: State,
     defer_depth: usize,
+    /// Loans that were active when the loop was entered.
+    loan_depth: usize,
 }
 
 struct Pc<'x, 'a> {
@@ -159,6 +188,9 @@ struct Pc<'x, 'a> {
     defers: Vec<Vec<Expr>>,
     ret_borrow: bool,
     in_defer: bool,
+    /// The loans of the operands evaluated so far, of every call around here
+    /// that has not started yet.
+    loans: Vec<Loan>,
     copy_cache: HashMap<Ty, bool>,
 }
 
@@ -199,6 +231,7 @@ impl<'x, 'a> Pc<'x, 'a> {
             defers: Vec::new(),
             ret_borrow,
             in_defer: false,
+            loans: Vec::new(),
             copy_cache: HashMap::new(),
         }
     }
@@ -445,9 +478,186 @@ impl<'x, 'a> Pc<'x, 'a> {
         }
     }
 
+    // ------------------------------------------------------------ loans
+
+    /// The local at the root of the place `e`, and the steps from it.
+    fn steps(e: &Expr) -> Option<(LocalId, Vec<Step>)> {
+        let (recv, step) = match &e.kind {
+            ExprKind::Local(l) | ExprKind::MoveLocal(l) => return Some((*l, vec![])),
+            ExprKind::MovePath { local, path } => {
+                let path = path.iter().map(|i| Step::Field(*i as usize));
+                return Some((*local, path.collect()));
+            }
+            ExprKind::Field { recv, index } | ExprKind::TupleField { recv, index } => {
+                (recv, Step::Field(*index))
+            }
+            ExprKind::Index { recv, .. } => (recv, Step::Index),
+            _ => return None,
+        };
+        let (l, mut p) = Self::steps(recv)?;
+        p.push(step);
+        Some((l, p))
+    }
+
+    /// A place as the source names it, with `[..]` for an index.
+    fn place_name(&mut self, e: &Expr) -> String {
+        match &e.kind {
+            ExprKind::Local(l) | ExprKind::MoveLocal(l) => self.name(*l),
+            ExprKind::MovePath { local, path } => self.path_str(*local, path),
+            ExprKind::Field { recv, index } => {
+                let field = match &recv.ty {
+                    Ty::Adt(d, _) => match &self.s.adt(*d).kind {
+                        AdtKind::Struct(fs) => fs.get(*index).map(|f| f.name.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let r = self.place_name(recv);
+                format!("{r}.{}", field.unwrap_or_else(|| index.to_string()))
+            }
+            ExprKind::TupleField { recv, index } => {
+                let r = self.place_name(recv);
+                format!("{r}.{index}")
+            }
+            ExprKind::Index { recv, .. } => {
+                let r = self.place_name(recv);
+                format!("{r}[..]")
+            }
+            _ => "this".into(),
+        }
+    }
+
+    /// The places that the value of `e` may be, or be a part of, when `e` is
+    /// borrowed. A temporary is none.
+    fn lends(&mut self, e: &Expr, exclusive: bool, out: &mut Vec<Loan>) {
+        if e.ty == Ty::Never {
+            return;
+        }
+        if let Some((local, path)) = Self::steps(e) {
+            let name = self.place_name(e);
+            let copy = self.copy(&e.ty.clone());
+            out.push(Loan {
+                copy,
+                local,
+                path,
+                exclusive,
+                name,
+            });
+            return;
+        }
+        match &e.kind {
+            ExprKind::Field { recv, .. }
+            | ExprKind::TupleField { recv, .. }
+            | ExprKind::Index { recv, .. } => self.lends(recv, exclusive, out),
+            ExprKind::Block(b) | ExprKind::Unsafe { body: b, .. } => {
+                if let Some(t) = &b.tail {
+                    self.lends(t, exclusive, out);
+                }
+            }
+            ExprKind::If {
+                then, otherwise, ..
+            }
+            | ExprKind::IfLet {
+                then, otherwise, ..
+            } => {
+                for x in then.tail.iter().chain(otherwise) {
+                    self.lends(x, exclusive, out);
+                }
+            }
+            ExprKind::Match { arms, .. } => {
+                for a in arms {
+                    self.lends(&a.body, exclusive, out);
+                }
+            }
+            // A borrowed result is tied to every argument the callee borrows.
+            ExprKind::Call { callee, args } => {
+                let ExprKind::FnRef(d, _) = callee.kind else {
+                    return;
+                };
+                let Some(sig) = self.s.sigs.get(&d).filter(|s| s.ret_borrow) else {
+                    return;
+                };
+                let modes: Vec<Mode> = sig.inputs.iter().map(|p| p.mode).collect();
+                for (m, a) in modes.iter().zip(args) {
+                    if *m != Mode::Own {
+                        self.lends(a, exclusive, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Reserve what `e` borrows until the caller truncates `loans` again.
+    fn lend(&mut self, e: &Expr, exclusive: bool) {
+        let mut out = Vec::new();
+        self.lends(e, exclusive, &mut out);
+        self.loans.extend(out);
+    }
+
+    /// Report a use of the place `e` that an active loan forbids.
+    fn check_loans(&mut self, e: &Expr, access: Access) -> bool {
+        let Some((l, path)) = Self::steps(e) else {
+            return true;
+        };
+        let clash = self.loans.iter().find(|x| {
+            let n = x.path.len().min(path.len());
+            x.local == l && x.path[..n] == path[..n] && (x.exclusive || access != Access::Read)
+        });
+        let Some(loan) = clash.cloned() else {
+            return true;
+        };
+        let what = match access {
+            Access::Read => "use",
+            Access::Move => "move",
+            Access::Assign => "assign to",
+            Access::BorrowExclusively => "exclusively borrow",
+        };
+        let n = self.place_name(e);
+        let how = if loan.exclusive { " exclusively" } else { "" };
+        let help = if loan.copy {
+            "; to pass the old value, copy it with `let` first"
+        } else {
+            ""
+        };
+        self.err(
+            "O014",
+            e.span,
+            format!(
+                "cannot {what} `{n}` here: an earlier operand borrows `{}`{how} until its call returns{help}",
+                loan.name
+            ),
+        );
+        false
+    }
+
     // ------------------------------------------------------------ expressions
 
     fn expr(&mut self, e: &mut Expr, consume: bool, st: &mut State) {
+        if st.is_none() {
+            return;
+        }
+        if !self.loans.is_empty() && Self::steps(e).is_some() {
+            let moves = consume && !self.copy(&e.ty.clone());
+            let access = if moves { Access::Move } else { Access::Read };
+            if !self.check_loans(e, access) {
+                return;
+            }
+        }
+        self.expr_unlent(e, consume, st);
+    }
+
+    /// The part `recv` of a place whose loans are already checked.
+    fn recv(&mut self, recv: &mut Expr, consume: bool, st: &mut State) {
+        if Self::steps(recv).is_some() {
+            self.expr_unlent(recv, consume, st);
+        } else {
+            self.expr(recv, consume, st);
+        }
+    }
+
+    /// `expr` after the check of the loans.
+    fn expr_unlent(&mut self, e: &mut Expr, consume: bool, st: &mut State) {
         if st.is_none() {
             return;
         }
@@ -483,7 +693,11 @@ impl<'x, 'a> Pc<'x, 'a> {
                     }
                     _ => (vec![Mode::In; args.len()], false),
                 };
+                let depth = self.loans.len();
                 self.expr(callee, false, st);
+                self.lend(callee, false);
+                // Variables already reported by O003 are not reported again.
+                let mut reported = HashSet::new();
                 // Law of exclusivity: an exclusively borrowed variable may not
                 // appear anywhere else in the same call.
                 for (i, a) in args.iter().enumerate() {
@@ -496,6 +710,7 @@ impl<'x, 'a> Pc<'x, 'a> {
                             .enumerate()
                             .any(|(j, b)| j != i && Self::mentions(b, root))
                         {
+                            reported.insert(root);
                             let n = self.name(root);
                             self.err(
                                 "O003",
@@ -506,9 +721,28 @@ impl<'x, 'a> Pc<'x, 'a> {
                     }
                 }
                 for (i, a) in args.iter_mut().enumerate() {
-                    let own = modes.get(i) == Some(&Mode::Own);
-                    self.expr(a, own, st);
+                    match modes.get(i) {
+                        Some(Mode::Own) => self.expr(a, true, st),
+                        Some(Mode::Inout) if Self::steps(a).is_some() => {
+                            if self.check_loans(a, Access::BorrowExclusively) {
+                                self.expr_unlent(a, false, st);
+                            }
+                            self.lend(a, true);
+                        }
+                        _ => {
+                            self.expr(a, false, st);
+                            self.lend(a, false);
+                        }
+                    }
+                    if !reported.is_empty() {
+                        let mut k = 0;
+                        self.loans.retain(|x| {
+                            k += 1;
+                            k <= depth || !reported.contains(&x.local)
+                        });
+                    }
                 }
+                self.loans.truncate(depth);
                 if ret_borrow && consume && !self.copy(&ety) {
                     self.err("O002", span, "cannot move out of a borrowed result (`-> in`); only Copy values can be taken out".into());
                 }
@@ -548,10 +782,17 @@ impl<'x, 'a> Pc<'x, 'a> {
                 // A field path of a local is a place: reading checks it,
                 // consuming a non-Copy part moves only that part.
                 let c = consume && !self.copy(&ety);
-                self.expr(recv, c, st);
+                self.recv(recv, c, st);
             }
             ExprKind::Index { recv, index } => {
+                // The base is chosen first: unless it is copied, it is
+                // borrowed while the index is evaluated.
+                let depth = self.loans.len();
+                if !self.copy(&recv.ty.clone()) {
+                    self.lend(recv, false);
+                }
                 self.expr(index, false, st);
+                self.loans.truncate(depth);
                 if consume && !self.copy(&ety) {
                     self.err(
                         "O004",
@@ -559,7 +800,7 @@ impl<'x, 'a> Pc<'x, 'a> {
                         "cannot move a non-Copy element out of an array".into(),
                     );
                 }
-                self.expr(recv, false, st);
+                self.recv(recv, false, st);
             }
             ExprKind::Unary { expr, .. } | ExprKind::Cast(expr) | ExprKind::Convert(expr) => {
                 self.expr(expr, false, st)
@@ -571,7 +812,14 @@ impl<'x, 'a> Pc<'x, 'a> {
                     self.expr(rhs, false, &mut s2);
                     *st = join(st.take(), s2);
                 } else {
+                    // On a type that is not Copy the operator is a call of
+                    // `eq` or `cmp`, which borrows both operands.
+                    let depth = self.loans.len();
+                    if !self.copy(&lhs.ty.clone()) {
+                        self.lend(lhs, false);
+                    }
                     self.expr(rhs, false, st);
+                    self.loans.truncate(depth);
                 }
             }
             ExprKind::Repeat { value, count } => {
@@ -632,11 +880,18 @@ impl<'x, 'a> Pc<'x, 'a> {
                     any
                 };
                 self.expr(scrutinee, binds, st);
+                let depth = self.loans.len();
+                let lent = !binds && !self.copy(&scrutinee.ty.clone());
                 let mut acc: State = None;
                 for a in arms.iter_mut() {
                     let mut s2 = st.clone();
                     if let Some(g) = &mut a.guard {
+                        // The patterns after this guard read the subject.
+                        if lent {
+                            self.lend(scrutinee, false);
+                        }
                         self.expr(g, false, &mut s2);
+                        self.loans.truncate(depth);
                     }
                     self.expr(&mut a.body, consume, &mut s2);
                     acc = join(acc, s2);
@@ -679,26 +934,30 @@ impl<'x, 'a> Pc<'x, 'a> {
                 // Taking non-Copy elements out of the array consumes it.
                 let c = self.pat_binds_noncopy(pat);
                 self.expr(array, c, st);
+                // An array that is neither copied nor consumed is borrowed.
+                let depth = self.loans.len();
+                if !c && !self.copy(&array.ty.clone()) {
+                    self.lend(array, false);
+                }
                 self.run_loop(st, true, |pc, s| {
                     let exit = s.clone();
                     pc.block(body, false, s);
                     exit
                 });
+                self.loans.truncate(depth);
             }
             ExprKind::Break(v) => {
                 if let Some(v) = v {
                     self.expr(v, true, st);
                 }
-                let depth = self.loops.last().map(|l| l.defer_depth).unwrap_or(0);
-                self.check_defers(depth, st);
+                self.leave_loop(st);
                 if let Some(lp) = self.loops.last_mut() {
                     lp.breaks = join(lp.breaks.take(), st.clone());
                 }
                 *st = None;
             }
             ExprKind::Continue => {
-                let depth = self.loops.last().map(|l| l.defer_depth).unwrap_or(0);
-                self.check_defers(depth, st);
+                self.leave_loop(st);
                 if let Some(lp) = self.loops.last_mut() {
                     lp.conts = join(lp.conts.take(), st.clone());
                 }
@@ -717,10 +976,13 @@ impl<'x, 'a> Pc<'x, 'a> {
                     let consume = !self.ret_borrow;
                     self.expr(v, consume, st);
                 }
-                self.check_defers(0, st);
+                self.leave_function(st);
                 *st = None;
             }
-            ExprKind::Try { expr, .. } => self.expr(expr, true, st),
+            ExprKind::Try { expr, .. } => {
+                self.expr(expr, true, st);
+                self.leave_function(st);
+            }
             ExprKind::Closure {
                 params,
                 body,
@@ -733,12 +995,14 @@ impl<'x, 'a> Pc<'x, 'a> {
                         ty: self.locals[*c as usize].ty.clone(),
                         kind: ExprKind::Local(*c),
                     };
-                    self.use_local(&mut fake, *c, true, st);
+                    self.expr(&mut fake, true, st);
                 }
                 let _ = params;
                 let saved_loops = std::mem::take(&mut self.loops);
                 let saved_defers = std::mem::take(&mut self.defers);
                 let saved_rb = std::mem::replace(&mut self.ret_borrow, false);
+                // The body runs later, on the closure's own copies.
+                let saved_loans = std::mem::take(&mut self.loans);
                 self.captured.push(caps.into_iter().collect());
                 let mut inner: State = Some(St::default());
                 self.expr(body, true, &mut inner);
@@ -746,6 +1010,7 @@ impl<'x, 'a> Pc<'x, 'a> {
                 self.loops = saved_loops;
                 self.defers = saved_defers;
                 self.ret_borrow = saved_rb;
+                self.loans = saved_loans;
             }
         }
     }
@@ -767,6 +1032,7 @@ impl<'x, 'a> Pc<'x, 'a> {
                 breaks: None,
                 conts: None,
                 defer_depth: self.defers.len(),
+                loan_depth: self.loans.len(),
             });
             let head_exit = body(self, &mut s);
             let lp = self.loops.pop().unwrap();
@@ -794,6 +1060,9 @@ impl<'x, 'a> Pc<'x, 'a> {
             Stmt::Let { init, .. } => self.expr(init, true, st),
             Stmt::Assign { place, op, value } => {
                 self.expr(value, true, st);
+                if st.is_some() && !self.check_loans(place, Access::Assign) {
+                    return;
+                }
                 match (Self::place_path(place), op.is_none()) {
                     (Some((l, path)), true) => {
                         // `p = v` re-initializes p and everything below it,
@@ -862,10 +1131,29 @@ impl<'x, 'a> Pc<'x, 'a> {
             }
             ExprKind::Local(_) | ExprKind::MoveLocal(_) | ExprKind::MovePath { .. } if read_old => {
                 let mut c = place.clone();
-                self.expr(&mut c, false, st);
+                self.expr_unlent(&mut c, false, st);
             }
             _ => {}
         }
+    }
+
+    /// `return` and `?`: every `defer` runs, and the calls whose operands were
+    /// being evaluated are abandoned, so nothing is borrowed any more.
+    fn leave_function(&mut self, st: &State) {
+        let saved = std::mem::take(&mut self.loans);
+        self.check_defers(0, st);
+        self.loans = saved;
+    }
+
+    /// The same for `break` and `continue`, up to the innermost loop.
+    fn leave_loop(&mut self, st: &State) {
+        let (defers, loans) = self
+            .loops
+            .last()
+            .map_or((0, 0), |l| (l.defer_depth, l.loan_depth));
+        let abandoned = self.loans.split_off(loans);
+        self.check_defers(defers, st);
+        self.loans.extend(abandoned);
     }
 
     /// Deferred expressions of scopes `from..` run at this exit: everything

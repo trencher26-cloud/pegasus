@@ -1,0 +1,25 @@
+// `?` leaves the function like `return`, so what a `defer` reads must be
+// initialized there too.
+struct R {
+    n: i32
+}
+fn eat(r: own R) {}
+fn get() -> Option<i32> = None
+
+fn returns() -> Option<i32> {
+    var s = R { n: 1 }
+    defer { let k = s.n } // error: O001
+    eat(s)
+    let x = match get() { Some(v) => v, None => { return None } }
+    s = R { n: 2 }
+    Some(x)
+}
+
+fn tries() -> Option<i32> {
+    var s = R { n: 1 }
+    defer { let k = s.n } // error: O001
+    eat(s)
+    let x = get()?
+    s = R { n: 2 }
+    Some(x)
+}

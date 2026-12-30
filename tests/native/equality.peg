@@ -51,11 +51,24 @@ fn p(x: i32) -> Point = Point { x, name: "p" }
 fn user(id: i32, visits: i32) -> User = User { id, visits }
 fn same<T: Eq>(a: T, b: T) -> bool = a == b
 
+struct Tag {
+    id: i32
+    note: i32
+}
+impl Copy for Tag {}
+impl Eq for Tag {
+    fn eq(self, other: Self) -> bool {
+        io.print(self.id)
+        self.id == other.id
+    }
+}
+
 fn main() -> ([bool; 3], [bool; 3], [bool; 3], [bool; 4], [bool; 3], (i32, i32)) {
-    // The left operand is its value when it was evaluated.
-    var u = user(1, 1)
-    let kept = u == { u = user(2, 2)
-        user(1, 5) }
+    // A Copy left operand is its value when it was evaluated. (One that is not
+    // Copy is borrowed: tests/sema/reject/call_borrows.peg.)
+    var u = Tag { id: 1, note: 1 }
+    let kept = u == { u = Tag { id: 2, note: 2 }
+        Tag { id: 1, note: 5 } }
     let gone = user(1, 1) != user(1, 9)
     let nan = Sample { v: 0.0 / 0.0 }
     let zero = Sample { v: 0.0 }

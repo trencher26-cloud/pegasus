@@ -1,0 +1,102 @@
+// An operand that names a place reserves it until its call returns: a later one
+// may not move, assign or exclusively borrow any part that overlaps
+// (spec/purm.md §3.1).
+struct R {
+    n: i32
+}
+impl Eq for R {}
+impl Ord for R {}
+impl R {
+    fn plus(self, k: i32) -> i32 = self.n + k
+    fn bump(inout self, k: i32) -> i32 {
+        self.n += k
+        self.n
+    }
+}
+struct V {
+    a: [R; 2]
+    b: R
+    c: R
+}
+fn mk(n: i32) -> V = V { a: [R { n }, R { n }], b: R { n }, c: R { n } }
+fn at(v: V, i: usize) -> in R = v.a[i]
+fn pick(p: V, q: V, c: bool) -> in R = if c { p.b } else { q.b }
+fn two(r: R, k: i32) -> i32 = r.n * 100 + k
+fn eat(v: own V) -> i32 = 3
+fn eatr(r: own R) -> i32 = 4
+fn set(v: inout V) -> i32 {
+    v = mk(7)
+    1
+}
+
+fn moved() -> i32 {
+    var v = mk(1)
+    let a = two(at(v, 0), eat(v)) // error: O014
+    v = mk(1)
+    let b = two(v.b, eatr(v.b)) // error: O014
+    v = mk(1)
+    a + b + two(v.b, eat(v)) // error: O014
+}
+
+fn assigned(v: inout V, p: inout V, q: inout V) {
+    let a = two(v.b, { v.b = R { n: 5 } // error: O014
+        2 })
+    let b = two(v.a[0], { v = mk(5) // error: O014
+        2 })
+    // Two indexes always count as equal.
+    let c = two(v.a[0], { v.a[1] = R { n: 5 } // error: O014
+        2 })
+    let d = two(v.b, { v.b.n = 5 // error: O014
+        2 })
+    // A borrowed result reserves everything it may come from.
+    let e = two(pick(p, q, true), set(&p)) // error: O014
+    let f = two(pick(p, q, true), set(&q)) // error: O014
+    let g = two(if v.b.n > 0 { v.b } else { v.c }, eat({ v.c = R { n: 1 } // error: O014
+        mk(1) }))
+    let h = two({ let k = 1
+        v.b }, set(&v)) // error: O014
+    let i = two(match v.b.n { 0 => v.a[0], _ => v.c }, set(&v)) // error: O014
+}
+
+fn nested(v: inout V, w: V) -> i32 {
+    let a = two(v.b, two(v.a[0], set(&v))) // error: O014
+    let b = two(v.b, two(w.b, set(&v))) // error: O014
+    two(v.b, { defer { v = mk(2) } // error: O014
+        1 })
+}
+
+fn receivers(v: inout V) -> i32 {
+    let a = v.b.plus(set(&v)) // error: O014
+    let b = v.b.plus(v.b.bump(1)) // error: O014
+    let c = v.b.bump(v.b.n) // error: O003
+    a + b + c
+}
+
+fn operators(v: inout V) {
+    let a = v.b == { v.b = R { n: 8 } // error: O014
+        R { n: 3 } }
+    let b = v.b < { v = mk(1) // error: O014
+        R { n: 3 } }
+    let c = v.a[{ v = mk(5) // error: O014
+        1 }].n
+    let d = match v.b {
+        R { n } if { v = mk(50) // error: O014
+            false } => n,
+        R { n } => n,
+    }
+    for _ in v.a {
+        v.a[0] = R { n: 1 } // error: O014
+    }
+}
+
+fn closures() -> i32 {
+    var f: fn(i32, i32) -> i32 = (a, b) => a + b
+    let a = f(1, { f = (a, b) => a - b // error: O014
+        1 })
+    var x = 1
+    let r = R { n: 1 }
+    let b = two(r, { let g = (k: i32) => k + r.n // error: O014
+        g(1) })
+    a + b + f(x, { x = 5 // error: O014
+        1 })
+}

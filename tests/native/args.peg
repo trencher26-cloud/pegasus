@@ -1,9 +1,11 @@
-//@ result: (501, 202, 901, 501, 102, 7)
-// An `in` argument that names a place is chosen in its turn but read when the
-// call starts, also when it is passed by value (spec/pir.md §2.1). Any other
-// argument is read as it is evaluated.
+//@ result: ([102, 102, 202, 107, 102, 902, 501, 7], (9, 1), 1)
+// Arguments are evaluated left to right, and one that names a place reserves it
+// until the call returns (spec/purm.md §3.1; what that forbids is in
+// tests/sema/reject/call_borrows.peg). What stays legal, on every path:
 
 fn f(x: u64, y: u64) -> u64 = x * 100 + y
+
+fn taken(x: own u64, y: u64) -> u64 = x * 100 + y
 
 fn bump(x: inout u64) -> u64 {
     x = x + 1
@@ -12,26 +14,50 @@ fn bump(x: inout u64) -> u64 {
 
 fn at(a: [u64; 3], i: usize) -> in u64 = a[i]
 
+struct Big {
+    a: u64
+    b: u64
+    c: u64
+}
+impl Copy for Big {}
+
+fn both(p: Big, q: Big) -> (u64, u64) = (p.a, q.a)
+
 fn leave() -> u64 {
     var a: [u64; 3] = [1, 2, 3]
     f(a[0], if a[1] == 2 { return 7 } else { 1 })
 }
 
-fn main() -> (u64, u64, u64, u64, u64, u64) {
+fn main() -> ([u64; 8], (u64, u64), u64) {
     var x: u64 = 1
-    let assigned = f(x, { x = 5
-        1 })
+    // A computed value reserves nothing, nor does an `own` argument.
+    let computed = f(x + 0, bump(&x))
     x = 1
-    let bumped = f(x, bump(&x))
+    let owned = taken(x, bump(&x))
+    // The old value, on purpose.
+    let old = x
+    let kept = f(old, { x = 7
+        2 })
+    x = 1
+    let after = f(1, { x = 7
+        x })
+    // Another place, and an index that changes after the element was chosen.
     var a: [u64; 3] = [1, 2, 3]
     var i: usize = 0
     let element = f(a[i], { i = 2
-        a[0] = 9
+        2 })
+    var p = (9u64, 1u64)
+    let field = f(p.0, { p.1 = 5
+        2 })
+    let borrowed = f(at([4, 5, 6], 1), { a[1] = 9
         1 })
-    a[1] = 1
-    let borrowed = f(at(a, 1), { a[1] = 5
-        1 })
+    // Operators read each operand in its turn.
     x = 1
-    let computed = f(x + 0, bump(&x))
-    (assigned, bumped, element, borrowed, computed, leave())
+    let summed = x + { x = 5
+        0 }
+    var b = Big { a: 1, b: 2, c: 3 }
+    let snapshot = b
+    let pair = both({ b.a = 9
+        b }, snapshot)
+    ([computed, owned, kept, after, element, field, borrowed, leave()], pair, summed)
 }

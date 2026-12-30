@@ -65,7 +65,8 @@ names exist in source (Phase 0 §6, decision 1).
   always be read out.
 - **Law of exclusivity** at a call: a variable passed with `&` to an `inout`
   parameter, or used as an `inout self` receiver, may not appear in any other
-  argument of the same call (**O003**).
+  argument of the same call (**O003**). What operands reserve until their call
+  returns is in §3.1 (**O014**).
 - **Borrow semantics.** An `in` argument is a shared reference to the
   caller's place and an `inout` argument an exclusive one: writes through an
   `inout` parameter change the caller's variable (PIR references, spec/pir.md
@@ -86,6 +87,48 @@ names exist in source (Phase 0 §6, decision 1).
 - **Regions:** a `region r { ... }` handle cannot leave its block: it has no
   nameable type and nothing can be allocated in a region until the standard
   library exists, so escape is impossible by construction in v0.1.
+
+### 3.1 A borrow is protected until its call returns
+
+Operands are evaluated left to right: the called closure, the receiver, then the
+arguments in parameter order. An operand that is borrowed **reserves** the place
+it names from then until the call returns, so during every later operand,
+whatever that contains: blocks, nested calls, loops, the `defer`s of its blocks.
+
+**Places.** A place is a local followed by steps: a field, a tuple position or an
+index. Two places overlap if they start at the same local and one path is a prefix
+of the other. Any two index steps count as equal, also `[0]` and `[1]`.
+
+**What an operand reserves:**
+
+| Operand | Reserved |
+|---|---|
+| a place passed to `in`, or a receiver taken by `self` | that place, shared |
+| a place passed to `inout`, or a receiver taken by `inout self` | that place, exclusively |
+| an argument of an `own` parameter | nothing: the value is moved or copied |
+| a call that returns `-> in T` | what its borrowed arguments reserve |
+| a block, `if` or `match` | what each of its possible results reserves |
+| any other expression | nothing: its value is a temporary of the call |
+| the closure in `f(x)`, for a variable `f` | `f`, shared |
+| the left side of `==`, `!=`, `<`, `>`, `<=`, `>=`, if its type is not Copy | as an `in` argument |
+| the base of an index, if its type is not Copy, while the index is evaluated | the base, shared |
+| the subject of `match`, if its type is not Copy and nothing moves out of it, while guards are evaluated | the subject, shared |
+| the array of a `for` loop, if its type is not Copy and nothing moves out of it, during the loop | the array, shared |
+
+**What is forbidden (O014).** A place that overlaps one reserved *shared* may not be
+moved, assigned or exclusively borrowed. One that overlaps a place reserved
+*exclusively* may not be used at all.
+
+**Copy arguments are no exception.** `f(x, { x = 5; 1 })` is O014 for an `i32` as
+for a large struct: it does not matter whether the type is Copy, how large it is or
+how the ABI passes it. To pass the old value, write `let old = x` first. This is a
+deliberate restriction that makes the evaluation of arguments predictable; it does
+not say that Copy values need borrowing. Operators read each Copy operand in its
+turn, so `x + { x = 5; 1 }` is allowed.
+
+**Leaving early.** `return`, `?`, `break` and `continue` inside an operand give up
+the calls whose operands were being evaluated, and what those reserved. The
+`defer`s that run then may use it.
 
 ## 4. `defer`
 
@@ -119,6 +162,7 @@ yet traced **[interp]**.
 | O010 | `Copy` implemented for a type with non-Copy fields |
 | O012 | repeat expression with a non-Copy element |
 | O013 | `defer` may not move a value |
+| O014 | a place is moved, assigned or borrowed while an earlier operand of a call reserves it (§3.1) |
 
 ## 7. Not yet implemented (see DEFERRED.md)
 
