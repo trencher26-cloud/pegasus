@@ -88,12 +88,17 @@ form (the whole variable, not the path).
 
 ### 2.5 Copy arguments
 
-Today `f(x, { x = 5; 1 })` passes 5, also for an `i32`, because an `in` argument is
-a reference that is read when the call starts (pir.md §2.1). **Proposed (D9):** E1
-applies to every `in` argument, whatever its type, so this becomes O014. Then the
-type does not matter, generic code behaves like concrete code, and no reader has
-to know which of the two values arrives. To pass the old value, write
-`let old = x` first. `x + { x = 5; 1 }` is unaffected.
+E1 applies to every `in` argument, whatever its type (D9). An argument that reads a
+place reserves it until the call returns: `f(x, { x = 5; 1 })` is O014 for an `i32`
+as for a large struct. It does not matter whether the type is Copy, how large it
+is, or how the ABI passes it. To pass the old value, write `let old = x` first.
+
+This is a deliberate restriction of the language, not a claim that a Copy value
+needs borrowing. Before it, such a call passed the *new* value, because an `in`
+argument is a reference that is read when the call starts (pir.md §2.1).
+
+Operators are not calls for this purpose: `x + { x = 5; 1 }` on numbers, and
+`==` or `<` on Copy types, read each operand's value in its turn.
 
 ### 2.6 Consequences for existing tests
 
@@ -121,6 +126,8 @@ Each line is one test, with the types of 2.1; `R` is not Copy.
 | `two(if c { v.b } else { v.a[0] }, 1)`, then `v` | `two(if c { v.b } else { v.a[0] }, set(&v))` |
 | `r == mk(r.n)` | `v.b == { v.b = r; s }`, `v.a[{ v = w; 1 }].n` |
 | `f(1)` on a closure | `f({ f = g; 1 })` |
+| `let old = x`, then `f(old, { x = 5; 1 })` | `f(x, { x = 5; 1 })` for `i32`, a tuple, and Copy structs of 1, 2, 3 and 20 fields |
+| `f(x, x)`, `own_i32(x, { x = 5; 1 })` | the same in generic code, with `T: Copy` |
 | | `two(v.b, { defer { v = w }; 1 })` |
 
 A generator adds random operand trees with its own model of 2.2 to 2.4: it
@@ -419,7 +426,7 @@ details above are settled before the step that needs them.
 | D6 | Mutable element access | The trait `Index`, under the rules of 5.1 |
 | D7 | Shared ownership (reference counting) | Not in this milestone |
 | D8 | `region` allocation | After `Vec`; its syntax stays reserved |
-| D9 | Does E1 also cover Copy arguments, `f(x, { x = 5; 1 })`? | **Open.** Proposed: yes, for every `in` argument (2.5) |
+| D9 | Does E1 also cover Copy arguments, `f(x, { x = 5; 1 })`? | Yes, for every `in` argument, whatever its type, size or ABI (2.5). Accepted 2026-12-30 |
 
 ## 10. Order of work
 
